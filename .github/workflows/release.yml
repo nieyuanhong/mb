@@ -1,0 +1,83 @@
+name: Build and Release Mailbox (mb)
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "mb-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. mb-v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Run unit tests
+                run: go test -v -count=1 ./...
+
+      - name: Determine release tag and commit
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Cross-compile static binaries
+                env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VER_FLAGS="-X github.com/nieyuanhong/mb/internal/version.Version=${TAG} -X github.com/nieyuanhong/mb/internal/version.Commit=${SHA}"
+
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w ${VER_FLAGS}" -o dist/mb-linux-amd64 ./cmd/mb
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w ${VER_FLAGS}" -o dist/mb-worker-linux-amd64 ./cmd/mb-worker
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w ${VER_FLAGS}" -o dist/mb-relay-linux-amd64 ./cmd/mb-relay
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w ${VER_FLAGS}" -o dist/mb-tproxy-linux-amd64 ./cmd/mb-tproxy
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w ${VER_FLAGS}" -o dist/mb-windows-amd64.exe ./cmd/mb
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H=windowsgui ${VER_FLAGS}" -o dist/mb-worker-windows-amd64.exe ./cmd/mb-worker
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H=windowsgui ${VER_FLAGS}" -o dist/mb-relay-windows-amd64.exe ./cmd/mb-relay
+
+          (cd dist && sha256sum mb-* > SHA256SUMS.txt)
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --clobber dist/*
+          else
+            gh release create "${TAG}" \
+              --target "${{ github.sha }}" \
+              --title "Mailbox ${TAG} (${SHA})" \
+              --notes "Automated build from \`${SHA}\` (Go 1.24, \`CGO_ENABLED=0\`, all unit tests passed). Includes \`SHA256SUMS.txt\` for verified self-update." \
+              dist/*
+          fi

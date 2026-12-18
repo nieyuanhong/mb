@@ -1,0 +1,11 @@
+FROM cloudflare/cloudflared:latest AS cf
+
+FROM alpine:3.22
+RUN sed -i 's|dl-cdn.alpinelinux.org|mirrors.ustc.edu.cn|g' /etc/apk/repositories \
+    && apk add --no-cache ca-certificates iptables su-exec
+COPY --from=cf /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+COPY mb-tproxy-linux-amd64 /usr/local/bin/mb-tproxy
+COPY cf-entrypoint.sh /usr/local/bin/cf-entrypoint.sh
+RUN chmod +x /usr/local/bin/mb-tproxy /usr/local/bin/cf-entrypoint.sh
+EXPOSE 20241
+ENTRYPOINT ["/usr/local/bin/cf-entrypoint.sh"]

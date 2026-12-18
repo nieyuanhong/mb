@@ -1,0 +1,154 @@
+package protocol
+
+import "encoding/json"
+
+// Envelope is the ONLY structure visible to the blind relay (sjc).
+// Relay sees only the target queue name (To), expiration TTL, and opaque AEAD ciphertext (Box).
+// To is bound as AEAD AAD so a compromised relay cannot redirect an envelope to another queue.
+type Envelope struct {
+	To  string `json:"to"`
+	TTL int    `json:"ttl"` // seconds before relay drops unclaimed message (clamped 5..3600)
+	Box string `json:"box"` // base64(version[1] || nonce[12] || aes256gcm(plaintext, aad=to))
+}
+
+// Message is the decrypted inner payload inside Envelope.Box.
+type Message struct {
+	ID       string          `json:"id"`                  // unique message ID for replay protection
+	TS       int64           `json:"ts"`                  // unix timestamp (seconds) when created
+	Exp      int64           `json:"exp"`                 // unix timestamp (seconds) when message expires
+	From     string          `json:"from"`                // logical sender ID (e.g. "cli-work", "gemini-task")
+	ReplyTo  string          `json:"reply_to,omitempty"`  // ephemeral reply queue name
+	ReplyKey string          `json:"reply_key,omitempty"` // base64 32-byte one-time AEAD key for reply
+	Kind     string          `json:"kind"`                // "ping", "exec", "batch", "http_local", "upgrade", "reply"
+	Body     json.RawMessage `json:"body,omitempty"`
+}
+
+// ExecRequest is the body for Kind == "exec".
+type ExecRequest struct {
+	Cmd     string `json:"cmd"`
+	Shell   string `json:"shell,omitempty"` // git-bash, powershell, wsl, bash
+	Cwd     string `json:"cwd,omitempty"`
+	Timeout int    `json:"timeout,omitempty"` // seconds (5..600)
+}
+
+// ExecResponse is the body for Kind == "reply" to an exec request.
+type ExecResponse struct {
+	OK         bool   `json:"ok"`
+	Node       string `json:"node"`
+	Shell      string `json:"shell,omitempty"`
+	Cwd        string `json:"cwd,omitempty"`
+	ExitCode   int    `json:"exit_code"`
+	Output     string `json:"output,omitempty"`
+	Error      string `json:"error,omitempty"`
+	DurationMs int64  `json:"duration_ms"`
+}
+
+// BatchStep is a single command step inside a BatchRequest.
+type BatchStep struct {
+	Name     string `json:"name,omitempty"`
+	Cmd      string `json:"cmd"`
+	Shell    string `json:"shell,omitempty"`     // overrides BatchRequest.Shell if non-empty
+	Cwd      string `json:"cwd,omitempty"`       // overrides BatchRequest.Cwd if non-empty
+	Timeout  int    `json:"timeout,omitempty"`   // per-step timeout seconds (5..600)
+	MaxBytes int    `json:"max_bytes,omitempty"` // per-step output cap in bytes (default 16384, max 65536)
+}
+
+// BatchRequest is the body for Kind == "batch".
+type BatchRequest struct {
+	Steps       []BatchStep `json:"steps"`
+	Shell       string      `json:"shell,omitempty"`         // default shell for steps
+	Cwd         string      `json:"cwd,omitempty"`           // default cwd for steps
+	StopOnError bool        `json:"stop_on_error,omitempty"` // abort remaining steps on first failure
+	Timeout     int         `json:"timeout,omitempty"`       // overall batch timeout seconds (10..600)
+	MaxBytes    int         `json:"max_bytes,omitempty"`     // default per-step output cap in bytes
+}
+
+// BatchStepResult is the per-step execution outcome inside BatchResponse.
+type BatchStepResult struct {
+	Index      int    `json:"index"`
+	Name       string `json:"name,omitempty"`
+	Shell      string `json:"shell,omitempty"`
+	Cwd        string `json:"cwd,omitempty"`
+	OK         bool   `json:"ok"`
+	ExitCode   int    `json:"exit_code"`
+	Output     string `json:"output,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Error      string `json:"error,omitempty"`
+	DurationMs int64  `json:"duration_ms"`
+}
+
+// BatchResponse is the body for Kind == "reply" to a batch request.
+type BatchResponse struct {
+	OK           bool              `json:"ok"`
+	Node         string            `json:"node"`
+	StoppedEarly bool              `json:"stopped_early,omitempty"`
+	Results      []BatchStepResult `json:"results"`
+	Error        string            `json:"error,omitempty"`
+	DurationMs   int64             `json:"duration_ms"`
+}
+
+// PingResponse is the body for Kind == "reply" to a ping request.
+type PingResponse struct {
+	OK              bool     `json:"ok"`
+	Node            string   `json:"node"`
+	Version         string   `json:"version,omitempty"`
+	Hostname        string   `json:"hostname"`
+	OS              string   `json:"os"`
+	Arch            string   `json:"arch"`
+	DefaultShell    string   `json:"default_shell"`
+	AvailableShells []string `json:"available_shells"`
+	DefaultCwd      string   `json:"default_cwd"`
+	Queues          []string `json:"queues"`
+	UptimeSec       int64    `json:"uptime_sec"`
+}
+
+// HTTPLocalRequest is the body for Kind == "http_local" (whitelisted local services like app-api/metrics).
+type HTTPLocalRequest struct {
+	Service string            `json:"service"` // must match worker's local_http_allowlist key
+	Method  string            `json:"method,omitempty"`
+	Path    string            `json:"path"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body,omitempty"`
+	Timeout int               `json:"timeout,omitempty"`
+}
+
+// HTTPLocalResponse is the body for Kind == "reply" to an http_local request.
+type HTTPLocalResponse struct {
+	OK         bool   `json:"ok"`
+	Node       string `json:"node"`
+	StatusCode int    `json:"status_code"`
+	Body       string `json:"body,omitempty"`
+	Error      string `json:"error,omitempty"`
+	DurationMs int64  `json:"duration_ms"`
+}
+
+// UpgradeRequest is the body for Kind == "upgrade" to self-update a remote worker (and optionally its companion mb CLI).
+type UpgradeRequest struct {
+	Repo       string `json:"repo,omitempty"`        // default nieyuanhong/mb
+	Tag        string `json:"tag,omitempty"`         // "" or "latest" or explicit release tag
+	Force      bool   `json:"force,omitempty"`       // force upgrade even if already on target tag
+	DryRun     bool   `json:"dry_run,omitempty"`     // check release metadata only
+	IncludeCLI bool   `json:"include_cli,omitempty"` // also update companion mb CLI if writable
+}
+
+// UpgradeResponse is the body for Kind == "reply" to an upgrade request.
+type UpgradeResponse struct {
+	OK          bool   `json:"ok"`
+	Node        string `json:"node"`
+	Updated     bool   `json:"updated"`
+	FromVersion string `json:"from_version"`
+	ToVersion   string `json:"to_version"`
+	CLIStatus   string `json:"cli_status,omitempty"`
+	Restarting  bool   `json:"restarting"`
+	Message     string `json:"message,omitempty"`
+	Error       string `json:"error,omitempty"`
+	DurationMs  int64  `json:"duration_ms"`
+}
+
+// QueueStatus is returned by relay GET /v1/status (metadata only, never message contents).
+type QueueStatus struct {
+	Queue        string `json:"queue"`
+	Online       bool   `json:"online"`
+	LastSeenUnix int64  `json:"last_seen_unix"`
+	Pending      int    `json:"pending"`
+}
