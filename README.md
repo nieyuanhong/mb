@@ -14,6 +14,8 @@
   - `mb batch`: multiple steps in one RTT with per-step exit codes, output quotas, and optional `-stop-on-error`.
   - `mb put` / `mb get`: atomic E2EE file upload & download (gzip + 192 KiB chunking + SHA-256 verification, up to 4 MiB, with worker-side path guards and optional `file_allowed_roots`).
   - `mb preset`: SHA-256-locked local allowlisted script runner (`approve` / `list` / `run` / `log`) with direct argv execution, `args_regex` validation, non-blocking locks, hard timeouts, and full log capture.
+  - `mb test`: decoupled temporary test channel (`bind` / `wait` / `status` / `cancel`) — drop scripts into `tests/rightnow/`, reconcile by SHA-256, and read `.reports/<job_id>.json` without naming devices.
+  - **Tiered Concurrency & Real-Time Resource Guard**: default `concurrency` raised to `8`, fast-lane (`-weight light` + `ping`/`test_status`/`test_cancel`) bypasses heavy slots, and real-time host memory watermarks (`max_mem_pct`, `min_avail_mem_mb`) protect workers from overload.
 - **Safe Self-Update with Automatic Rollback**: `mb self-update` and `mb upgrade -to <node>` verify `SHA256SUMS.txt`, run pre-swap `-self-test -probe`, and keep/restore the previous binary if anything fails.
 
 ## Quick Start
@@ -167,6 +169,17 @@ Machine-readable error codes returned on failure: `not_found`, `disabled`, `sha2
 1. **Tier 1 — Allowlisted Presets (`mb preset`)**: Preferred for sensitive, stateful, or high-frequency operations (builds, tests, fast-forward pulls, restarts). Scripts live on-host, are SHA-256-locked via `presets.toml`, accept only regex-validated `--arg` values, hold a non-blocking lock, and enforce hard timeouts (`1`–`3600s`).
 2. **Tier 2 — Short Read-Only `mb exec` / `mb batch`**: Lightweight inspections, status checks, and diagnostics within the 64 KiB output cap.
 3. **No Zero-Approval Auto-Exec**: Never automatically execute arbitrary scripts pushed over `mb put` without explicit human approval (`mb preset approve` locks the script's exact SHA-256).
+
+## Decoupled Test Channel & Resource Guard (`mb test`)
+
+For short-lived, high-frequency verification scripts, `mb` provides a producer–consumer test channel plus tiered concurrency & host memory guards:
+
+- **Producer (LLM / developer)** only writes scripts into `tests/rightnow/` (`.py`, `.ps1`, `.cmd`, `.sh`) and runs `mb test wait` / `mb test status` / `mb test cancel <job_id>` without specifying target nodes.
+- **One-time project binding**: `mb test bind -pool <queue>` writes `.mb-test-binding.json`.
+- **Opt-in consumer security**: `worker.json` defaults `"enable_test_consumer": false` (physically rejects `test_run` with `403`); enable `"enable_test_consumer": true` on isolated sandbox nodes (or on other nodes when explicitly requested).
+- **Tiered concurrency**: default `concurrency` is `8`; `-weight light` and control-plane commands (`ping`, `test_status`, `test_cancel`) use a fast-lane that never blocks on heavy builds; `normal`/`heavy` tasks check real-time host memory (`max_mem_pct`, `min_avail_mem_mb`).
+
+See the full architecture guide, `worker.json` reference, GitHub 15s fallback comparison, and copy-pasteable LLM usage examples in **[docs/TEST-CHANNEL-GUIDE.md](./docs/TEST-CHANNEL-GUIDE.md)**.
 
 ## Building from Source
 
