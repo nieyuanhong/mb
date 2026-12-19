@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  test-and-cross-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Vet and run all unit tests
+        run: |
+          go vet ./...
+          go test -v -count=1 ./...
+
+      - name: Cross-compile static binaries (4 targets)
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0
+          GOOS=linux   GOARCH=amd64 go build -o /tmp/mb-linux-amd64 ./cmd/mb
+          GOOS=linux   GOARCH=amd64 go build -o /tmp/mb-worker-linux-amd64 ./cmd/mb-worker
+          GOOS=linux   GOARCH=amd64 go build -o /tmp/mb-relay-linux-amd64 ./cmd/mb-relay
+          GOOS=linux   GOARCH=arm64 go build -o /tmp/mb-linux-arm64 ./cmd/mb
+          GOOS=linux   GOARCH=arm64 go build -o /tmp/mb-worker-linux-arm64 ./cmd/mb-worker
+          GOOS=windows GOARCH=amd64 go build -o /tmp/mb-windows-amd64.exe ./cmd/mb
+          GOOS=windows GOARCH=amd64 go build -o /tmp/mb-worker-windows-amd64.exe ./cmd/mb-worker
+          GOOS=darwin  GOARCH=arm64 go build -o /tmp/mb-darwin-arm64 ./cmd/mb
+          GOOS=darwin  GOARCH=arm64 go build -o /tmp/mb-worker-darwin-arm64 ./cmd/mb-worker

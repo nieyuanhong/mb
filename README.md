@@ -12,7 +12,12 @@
   - `mb ping -to <node>`: reports OS, hostname, `default_shell`, `default_cwd`, and running `version`.
   - `mb exec -stdin` / `-f <script>`: avoids shell quote-escaping headaches.
   - `mb batch`: multiple steps in one RTT with per-step exit codes, output quotas, and optional `-stop-on-error`.
-- **Safe Self-Update with Automatic Rollback**: `mb self-update` and `mb upgrade -to <node>` verify `SHA256SUMS.txt`, run pre-swap `-self-test -probe`, and keep/restore the previous binary if anything fails.
+  - `mb put` / `mb get`: atomic E2EE file upload & download (gzip + 192 KiB chunking + SHA-256 verification, up to 4 MiB, with worker-side path guards and optional `file_allowed_roots`).
+- **Safe Self-Update with Automatic Rollback**: `# Atomic E2EE file upload / download (works over existing 512 KiB relays)
+mb put -to devbox -mkdir ./patch.diff /workspace/project/patch.diff
+mb get -to devbox /workspace/project/test.log - > ./test.log
+
+mb self-update` and `mb upgrade -to <node>` verify `SHA256SUMS.txt`, run pre-swap `-self-test -probe`, and keep/restore the previous binary if anything fails.
 
 ## Quick Start
 
