@@ -30,7 +30,7 @@ chmod 600 "$CFG_PATH"
 if [[ -n "$LOCAL_BIN" && -f "$LOCAL_BIN" ]]; then
   install -m 0755 "$LOCAL_BIN" "$WORKER_BIN"
 elif command -v gh >/dev/null 2>&1; then
-  gh release download latest -R nieyuanhong/mb -p "mb-worker-linux-amd64" -O "$WORKER_BIN" --clobber
+  gh release download -R nieyuanhong/mb -p "mb-worker-linux-amd64" -O "$WORKER_BIN" --clobber
   chmod 0755 "$WORKER_BIN"
 else
   echo "ERROR: provide path to mb-worker-linux-amd64 as arg 2 (or install/auth gh CLI)." >&2
