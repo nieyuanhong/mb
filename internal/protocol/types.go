@@ -29,6 +29,7 @@ type ExecRequest struct {
 	Shell   string `json:"shell,omitempty"` // git-bash, powershell, wsl, bash
 	Cwd     string `json:"cwd,omitempty"`
 	Timeout int    `json:"timeout,omitempty"` // seconds (5..600)
+	Weight  string `json:"weight,omitempty"`  // "light", "normal" (default), or "heavy"
 }
 
 // ExecResponse is the body for Kind == "reply" to an exec request.
@@ -61,6 +62,7 @@ type BatchRequest struct {
 	StopOnError bool        `json:"stop_on_error,omitempty"` // abort remaining steps on first failure
 	Timeout     int         `json:"timeout,omitempty"`       // overall batch timeout seconds (10..600)
 	MaxBytes    int         `json:"max_bytes,omitempty"`     // default per-step output cap in bytes
+	Weight      string      `json:"weight,omitempty"`        // "light", "normal" (default), or "heavy"
 }
 
 // BatchStepResult is the per-step execution outcome inside BatchResponse.
@@ -99,7 +101,13 @@ type PingResponse struct {
 	AvailableShells []string `json:"available_shells"`
 	DefaultCwd      string   `json:"default_cwd"`
 	Queues          []string `json:"queues"`
-	UptimeSec       int64    `json:"uptime_sec"`
+	UptimeSec          int64    `json:"uptime_sec"`
+	Concurrency        int      `json:"concurrency,omitempty"`
+	ActiveTasks        int      `json:"active_tasks,omitempty"`
+	EnableTestConsumer bool     `json:"enable_test_consumer,omitempty"`
+	MemUsedPct         float64  `json:"mem_used_pct,omitempty"`
+	MemAvailMB         int64    `json:"mem_avail_mb,omitempty"`
+	Load1              float64  `json:"load_1,omitempty"`
 }
 
 // HTTPLocalRequest is the body for Kind == "http_local" (whitelisted local services like app-api/metrics).
@@ -203,4 +211,74 @@ type QueueStatus struct {
 	Online       bool   `json:"online"`
 	LastSeenUnix int64  `json:"last_seen_unix"`
 	Pending      int    `json:"pending"`
+}
+
+// TestRunRequest is the body for Kind == "test_run" (decoupled test consumer channel).
+type TestRunRequest struct {
+	JobID      string   `json:"job_id"`
+	Filename   string   `json:"filename"`
+	ContentB64 string   `json:"content_b64"`
+	SHA256     string   `json:"sha256"`
+	Args       []string `json:"args,omitempty"`
+	Timeout    int      `json:"timeout,omitempty"` // seconds (1..120, default 60)
+	Weight     string   `json:"weight,omitempty"`  // "light", "normal" (default), or "heavy"
+}
+
+// TestRunResponse is the body for Kind == "reply" to a test_run request (also persisted as a report).
+type TestRunResponse struct {
+	OK         bool   `json:"ok"`
+	JobID      string `json:"job_id"`
+	Node       string `json:"node"`
+	Filename   string `json:"filename,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+	Status     string `json:"status"` // "ok", "failed", "rejected", "cancelled", "timeout", "busy"
+	ExitCode   int    `json:"exit_code"`
+	Output     string `json:"output,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Error      string `json:"error,omitempty"`
+	DurationMs int64  `json:"duration_ms"`
+	StartedAt  int64  `json:"started_at,omitempty"`
+	FinishedAt int64  `json:"finished_at,omitempty"`
+}
+
+// TestStatusRequest is the body for Kind == "test_status" (fast-lane control query).
+type TestStatusRequest struct {
+	JobID string `json:"job_id,omitempty"` // optional filter; empty returns active + recent jobs
+}
+
+// TestJobSummary describes an active or recently completed test consumer job on a worker.
+type TestJobSummary struct {
+	JobID      string `json:"job_id"`
+	Filename   string `json:"filename,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+	Status     string `json:"status"` // "running", "ok", "failed", "cancelled", "timeout", "rejected"
+	ExitCode   int    `json:"exit_code"`
+	StartedAt  int64  `json:"started_at,omitempty"`
+	FinishedAt int64  `json:"finished_at,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// TestStatusResponse is the body for Kind == "reply" to a test_status request.
+type TestStatusResponse struct {
+	OK                 bool             `json:"ok"`
+	Node               string           `json:"node"`
+	EnableTestConsumer bool             `json:"enable_test_consumer"`
+	Jobs               []TestJobSummary `json:"jobs,omitempty"`
+	Error              string           `json:"error,omitempty"`
+}
+
+// TestCancelRequest is the body for Kind == "test_cancel" (fast-lane interrupt).
+type TestCancelRequest struct {
+	JobID string `json:"job_id"`
+}
+
+// TestCancelResponse is the body for Kind == "reply" to a test_cancel request.
+type TestCancelResponse struct {
+	OK        bool   `json:"ok"`
+	Node      string `json:"node"`
+	JobID     string `json:"job_id"`
+	Cancelled bool   `json:"cancelled"`
+	Message   string `json:"message,omitempty"`
+	Error     string `json:"error,omitempty"`
 }

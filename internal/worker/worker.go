@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nieyuanhong/mb/internal/client"
@@ -24,6 +25,9 @@ import (
 
 const (
 	busyWaitTimeout          = 5 * time.Second
+	defaultConcurrency       = 8
+	defaultMaxMemPct         = 90.0
+	defaultMinAvailMemMB     = 512
 	maxBatchSteps            = 32
 	defaultBatchStepMaxBytes = 16 * 1024  // 16 KiB per step default
 	minBatchStepMaxBytes     = 512        // floor when explicit per-step cap is given
@@ -46,27 +50,36 @@ type Config struct {
 	FileAllowedRoots   []string          `json:"file_allowed_roots,omitempty"` // optional allowlist of roots for file_put/file_get
 	LocalHTTPAllowlist map[string]string `json:"local_http_allowlist"` // e.g. {"app-api": "http://127.0.0.1:8080"}
 	AllowedFrom        []string          `json:"allowed_from"`         // optional sender ID allowlist (empty = any key holder)
-	Concurrency        int               `json:"concurrency"`          // max parallel exec/http tasks (default 2)
-	UpdateRepo         string            `json:"update_repo,omitempty"` // GitHub repo for self-update (default nieyuanhong/mb)
-	GHToken            string            `json:"gh_token,omitempty"`    // optional GitHub token for private release downloads
-	ConfigPath         string            `json:"-"`                     // runtime config path (populated by main)
-	LogPath            string            `json:"-"`                     // runtime log path (populated by main)
+	Concurrency        int               `json:"concurrency"`          // max parallel normal/heavy tasks (default 8)
+	EnableTestConsumer bool              `json:"enable_test_consumer,omitempty"` // opt-in decoupled test script consumer (default false)
+	MaxMemPct          float64           `json:"max_mem_pct,omitempty"`          // reject normal/heavy tasks when host memory usage >= pct (default 90, <0 disables)
+	MinAvailMemMB      int64             `json:"min_avail_mem_mb,omitempty"`     // reject normal/heavy tasks when host available memory < MB (default 512, <0 disables)
+	UpdateRepo         string            `json:"update_repo,omitempty"`          // GitHub repo for self-update (default nieyuanhong/mb)
+	GHToken            string            `json:"gh_token,omitempty"`             // optional GitHub token for private release downloads
+	ConfigPath         string            `json:"-"`                              // runtime config path (populated by main)
+	LogPath            string            `json:"-"`                              // runtime log path (populated by main)
 }
 
 type Worker struct {
-	cfg           Config
-	keys          map[string][]byte
-	queueNames    []string
-	relays        []*client.RelayClient
-	failThreshold int
-	probeInterval time.Duration
-	replay        *crypto.ReplayGuard
-	startedAt     time.Time
-	localHTTP     *http.Client
-	sem           chan struct{}
-	dispatch      chan struct{}
-	putMu         sync.Mutex
-	stagedPuts    map[string]*stagedPut
+	cfg             Config
+	keys            map[string][]byte
+	queueNames      []string
+	relays          []*client.RelayClient
+	failThreshold   int
+	probeInterval   time.Duration
+	replay          *crypto.ReplayGuard
+	startedAt       time.Time
+	localHTTP       *http.Client
+	sem             chan struct{}
+	lightSem        chan struct{}
+	dispatch        chan struct{}
+	activeTasks     atomic.Int32
+	resourceSampler func() ResourceSnapshot
+	putMu           sync.Mutex
+	stagedPuts      map[string]*stagedPut
+	testMu          sync.Mutex
+	activeTests     map[string]context.CancelFunc
+	recentTests     map[string]protocol.TestJobSummary
 }
 
 func New(cfg Config) (*Worker, error) {
@@ -119,10 +132,17 @@ func New(cfg Config) (*Worker, error) {
 	}
 	conc := cfg.Concurrency
 	if conc <= 0 {
-		conc = 2
+		conc = defaultConcurrency
 	}
 	cfg.Concurrency = conc
-	dispatchCap := max(32, conc*8)
+	if cfg.MaxMemPct == 0 {
+		cfg.MaxMemPct = defaultMaxMemPct
+	}
+	if cfg.MinAvailMemMB == 0 {
+		cfg.MinAvailMemMB = defaultMinAvailMemMB
+	}
+	lightCap := max(32, conc*4)
+	dispatchCap := max(64, conc*8)
 
 	ft := cfg.FailThreshold
 	if ft <= 0 {
@@ -141,17 +161,21 @@ func New(cfg Config) (*Worker, error) {
 	cfg.RelayURL = rawURLs[0]
 
 	return &Worker{
-		cfg:           cfg,
-		keys:          keys,
-		queueNames:    names,
-		relays:        relays,
-		failThreshold: ft,
-		probeInterval: time.Duration(probeSec) * time.Second,
-		replay:        crypto.NewReplayGuard(10000),
-		startedAt:     time.Now(),
-		localHTTP:     &http.Client{Timeout: 45 * time.Second},
-		sem:           make(chan struct{}, conc),
-		dispatch:      make(chan struct{}, dispatchCap),
+		cfg:             cfg,
+		keys:            keys,
+		queueNames:      names,
+		relays:          relays,
+		failThreshold:   ft,
+		probeInterval:   time.Duration(probeSec) * time.Second,
+		replay:          crypto.NewReplayGuard(10000),
+		startedAt:       time.Now(),
+		localHTTP:       &http.Client{Timeout: 45 * time.Second},
+		sem:             make(chan struct{}, conc),
+		lightSem:        make(chan struct{}, lightCap),
+		dispatch:        make(chan struct{}, dispatchCap),
+		resourceSampler: sampleSystemResources,
+		activeTests:     make(map[string]context.CancelFunc),
+		recentTests:     make(map[string]protocol.TestJobSummary),
 	}, nil
 }
 
@@ -159,7 +183,8 @@ func New(cfg Config) (*Worker, error) {
 // and periodic recovery probes back to primary.
 // Polling never blocks on heavy execution slots so heartbeats and ping replies stay live.
 func (w *Worker) Run(ctx context.Context) error {
-	log.Printf("[mb-worker] node=%s listening on queues=%v relays=%v concurrency=%d", w.cfg.NodeName, w.queueNames, w.cfg.RelayURLs, w.cfg.Concurrency)
+	log.Printf("[mb-worker] node=%s listening on queues=%v relays=%v concurrency=%d test_consumer=%v max_mem_pct=%.0f min_avail_mb=%d",
+		w.cfg.NodeName, w.queueNames, w.cfg.RelayURLs, w.cfg.Concurrency, w.cfg.EnableTestConsumer, w.cfg.MaxMemPct, w.cfg.MinAvailMemMB)
 	backoff := time.Second
 	activeIdx := 0
 	tryIdx := 0
@@ -258,21 +283,114 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 }
 
-func (w *Worker) acquireExecSlot(ctx context.Context) bool {
+func normalizeWeight(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "light":
+		return "light"
+	case "heavy":
+		return "heavy"
+	default:
+		return "normal"
+	}
+}
+
+func extractWeight(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "normal"
+	}
+	var probe struct {
+		Weight string `json:"weight"`
+	}
+	_ = json.Unmarshal(raw, &probe)
+	return normalizeWeight(probe.Weight)
+}
+
+func (w *Worker) sampleResources() ResourceSnapshot {
+	if w.resourceSampler != nil {
+		return w.resourceSampler()
+	}
+	return sampleSystemResources()
+}
+
+func (w *Worker) checkResourcePressure() string {
+	snap := w.sampleResources()
+	if !snap.Valid {
+		return ""
+	}
+	if w.cfg.MaxMemPct > 0 && snap.MemUsedPct >= w.cfg.MaxMemPct {
+		return fmt.Sprintf("worker busy: host memory pressure (used %.1f%% >= limit %.1f%%, avail %dMB)", snap.MemUsedPct, w.cfg.MaxMemPct, snap.MemAvailMB)
+	}
+	if w.cfg.MinAvailMemMB > 0 && snap.MemAvailMB < w.cfg.MinAvailMemMB {
+		return fmt.Sprintf("worker busy: low host available memory (%dMB < min %dMB, used %.1f%%)", snap.MemAvailMB, w.cfg.MinAvailMemMB, snap.MemUsedPct)
+	}
+	return ""
+}
+
+// acquireSlot implements tiered concurrency & real-time host resource admission control:
+//   - "light" tasks take the fast-lane semaphore and bypass heavy slot limits & memory watermarks.
+//   - "normal" and "heavy" tasks check host memory watermarks first, then acquire the main execution semaphore.
+func (w *Worker) acquireSlot(ctx context.Context, weight string) (func(), string) {
+	weight = normalizeWeight(weight)
+	if weight == "light" {
+		if w.lightSem == nil {
+			w.activeTasks.Add(1)
+			return func() { w.activeTasks.Add(-1) }, ""
+		}
+		select {
+		case w.lightSem <- struct{}{}:
+			w.activeTasks.Add(1)
+			return func() {
+				w.activeTasks.Add(-1)
+				<-w.lightSem
+			}, ""
+		default:
+		}
+		timer := time.NewTimer(busyWaitTimeout)
+		defer timer.Stop()
+		select {
+		case w.lightSem <- struct{}{}:
+			w.activeTasks.Add(1)
+			return func() {
+				w.activeTasks.Add(-1)
+				<-w.lightSem
+			}, ""
+		case <-timer.C:
+			return nil, fmt.Sprintf("worker busy: all %d fast-lane slots in use", cap(w.lightSem))
+		case <-ctx.Done():
+			return nil, "worker shutting down"
+		}
+	}
+
+	if msg := w.checkResourcePressure(); msg != "" {
+		return nil, msg
+	}
+
+	if w.sem == nil {
+		w.activeTasks.Add(1)
+		return func() { w.activeTasks.Add(-1) }, ""
+	}
 	select {
 	case w.sem <- struct{}{}:
-		return true
+		w.activeTasks.Add(1)
+		return func() {
+			w.activeTasks.Add(-1)
+			<-w.sem
+		}, ""
 	default:
 	}
 	timer := time.NewTimer(busyWaitTimeout)
 	defer timer.Stop()
 	select {
 	case w.sem <- struct{}{}:
-		return true
+		w.activeTasks.Add(1)
+		return func() {
+			w.activeTasks.Add(-1)
+			<-w.sem
+		}, ""
 	case <-timer.C:
-		return false
+		return nil, fmt.Sprintf("worker busy: all %d execution slots in use", cap(w.sem))
 	case <-ctx.Done():
-		return false
+		return nil, "worker shutting down"
 	}
 }
 
@@ -300,74 +418,104 @@ func (w *Worker) handleEnvelope(ctx context.Context, srcRelay *client.RelayClien
 	var postReply func()
 	switch msg.Kind {
 	case "ping":
-		// Always bypass execution slots so liveness checks never starve.
+		// Always bypass execution slots so liveness & resource checks never starve.
 		replyBody = w.handlePing()
+	case "test_status":
+		// Fast-lane control plane: always bypass execution slots.
+		replyBody = w.handleTestStatus(msg.Body)
+	case "test_cancel":
+		// Fast-lane control plane: always bypass execution slots so running tests can be interrupted immediately.
+		replyBody = w.handleTestCancel(msg.Body)
+	case "test_run":
+		if !w.cfg.EnableTestConsumer {
+			replyBody = w.handleTestRun(ctx, msg.Body)
+		} else if release, busyMsg := w.acquireSlot(ctx, extractWeight(msg.Body)); busyMsg != "" {
+			var probe struct {
+				JobID    string `json:"job_id"`
+				Filename string `json:"filename"`
+				SHA256   string `json:"sha256"`
+			}
+			_ = json.Unmarshal(msg.Body, &probe)
+			replyBody = protocol.TestRunResponse{
+				OK:       false,
+				JobID:    probe.JobID,
+				Node:     w.cfg.NodeName,
+				Filename: probe.Filename,
+				SHA256:   probe.SHA256,
+				Status:   "busy",
+				ExitCode: 429,
+				Error:    busyMsg,
+			}
+		} else {
+			defer release()
+			replyBody = w.handleTestRun(ctx, msg.Body)
+		}
 	case "exec":
-		if !w.acquireExecSlot(ctx) {
+		if release, busyMsg := w.acquireSlot(ctx, extractWeight(msg.Body)); busyMsg != "" {
 			replyBody = protocol.ExecResponse{
 				OK:       false,
 				Node:     w.cfg.NodeName,
 				ExitCode: 429,
-				Error:    fmt.Sprintf("worker busy: all %d execution slots in use", w.cfg.Concurrency),
+				Error:    busyMsg,
 			}
 		} else {
-			defer func() { <-w.sem }()
+			defer release()
 			replyBody = w.handleExec(ctx, msg.Body)
 		}
 	case "batch":
-		if !w.acquireExecSlot(ctx) {
+		if release, busyMsg := w.acquireSlot(ctx, extractWeight(msg.Body)); busyMsg != "" {
 			replyBody = protocol.BatchResponse{
 				OK:    false,
 				Node:  w.cfg.NodeName,
-				Error: fmt.Sprintf("worker busy: all %d execution slots in use", w.cfg.Concurrency),
+				Error: busyMsg,
 			}
 		} else {
-			defer func() { <-w.sem }()
+			defer release()
 			replyBody = w.handleBatch(ctx, msg.Body)
 		}
 	case "http_local":
-		if !w.acquireExecSlot(ctx) {
+		if release, busyMsg := w.acquireSlot(ctx, "normal"); busyMsg != "" {
 			replyBody = protocol.HTTPLocalResponse{
 				OK:         false,
 				Node:       w.cfg.NodeName,
 				StatusCode: 429,
-				Error:      fmt.Sprintf("worker busy: all %d execution slots in use", w.cfg.Concurrency),
+				Error:      busyMsg,
 			}
 		} else {
-			defer func() { <-w.sem }()
+			defer release()
 			replyBody = w.handleHTTPLocal(ctx, msg.Body)
 		}
 	case "file_put":
-		if !w.acquireExecSlot(ctx) {
+		if release, busyMsg := w.acquireSlot(ctx, "normal"); busyMsg != "" {
 			replyBody = protocol.FilePutResponse{
 				OK:    false,
 				Node:  w.cfg.NodeName,
-				Error: fmt.Sprintf("worker busy: all %d execution slots in use", w.cfg.Concurrency),
+				Error: busyMsg,
 			}
 		} else {
-			defer func() { <-w.sem }()
+			defer release()
 			replyBody = w.handleFilePut(msg.Body)
 		}
 	case "file_get":
-		if !w.acquireExecSlot(ctx) {
+		if release, busyMsg := w.acquireSlot(ctx, "normal"); busyMsg != "" {
 			replyBody = protocol.FileGetResponse{
 				OK:    false,
 				Node:  w.cfg.NodeName,
-				Error: fmt.Sprintf("worker busy: all %d execution slots in use", w.cfg.Concurrency),
+				Error: busyMsg,
 			}
 		} else {
-			defer func() { <-w.sem }()
+			defer release()
 			replyBody = w.handleFileGet(msg.Body)
 		}
 	case "upgrade":
-		if !w.acquireExecSlot(ctx) {
+		if release, busyMsg := w.acquireSlot(ctx, "normal"); busyMsg != "" {
 			replyBody = protocol.UpgradeResponse{
 				OK:    false,
 				Node:  w.cfg.NodeName,
-				Error: fmt.Sprintf("worker busy: all %d execution slots in use", w.cfg.Concurrency),
+				Error: busyMsg,
 			}
 		} else {
-			defer func() { <-w.sem }()
+			defer release()
 			replyBody, postReply = w.handleUpgrade(ctx, msg.Body)
 		}
 	default:
@@ -417,19 +565,29 @@ func (w *Worker) sendReply(ctx context.Context, dstRelay *client.RelayClient, re
 
 func (w *Worker) handlePing() protocol.PingResponse {
 	hn, _ := os.Hostname()
-	return protocol.PingResponse{
-		OK:              true,
-		Node:            w.cfg.NodeName,
-		Version:         version.String(),
-		Hostname:        hn,
-		OS:              runtime.GOOS,
-		Arch:            runtime.GOARCH,
-		DefaultShell:    w.cfg.DefaultShell,
-		AvailableShells: w.cfg.AvailableShells,
-		DefaultCwd:      w.cfg.DefaultCwd,
-		Queues:          w.queueNames,
-		UptimeSec:       int64(time.Since(w.startedAt).Seconds()),
+	snap := w.sampleResources()
+	resp := protocol.PingResponse{
+		OK:                 true,
+		Node:               w.cfg.NodeName,
+		Version:            version.String(),
+		Hostname:           hn,
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		DefaultShell:       w.cfg.DefaultShell,
+		AvailableShells:    w.cfg.AvailableShells,
+		DefaultCwd:         w.cfg.DefaultCwd,
+		Queues:             w.queueNames,
+		UptimeSec:          int64(time.Since(w.startedAt).Seconds()),
+		Concurrency:        w.cfg.Concurrency,
+		ActiveTasks:        int(w.activeTasks.Load()),
+		EnableTestConsumer: w.cfg.EnableTestConsumer,
 	}
+	if snap.Valid {
+		resp.MemUsedPct = float64(int(snap.MemUsedPct*10+0.5)) / 10.0
+		resp.MemAvailMB = snap.MemAvailMB
+		resp.Load1 = float64(int(snap.Load1*100+0.5)) / 100.0
+	}
+	return resp
 }
 
 func (w *Worker) handleExec(ctx context.Context, raw json.RawMessage) protocol.ExecResponse {
