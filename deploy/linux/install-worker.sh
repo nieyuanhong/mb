@@ -10,7 +10,7 @@ mkdir -p "$(dirname "$INSTALL_BIN")" "$(dirname "$CFG_PATH")"
 install -m 0755 "$BIN_SRC" "$INSTALL_BIN"
 
 if [ ! -f "$CFG_PATH" ]; then
-  echo "ERROR: create $CFG_PATH first (see mailbox/README.md)" >&2
+  echo "ERROR: create $CFG_PATH first (see README.md)" >&2
   exit 1
 fi
 chmod 600 "$CFG_PATH"

@@ -37,7 +37,7 @@ if ($WorkerBin -and (Test-Path $WorkerBin)) {
 } elseif (Test-Path (Join-Path $PSScriptRoot "..\dist\mb-worker-windows-amd64.exe")) {
   Copy-Item -Force (Join-Path $PSScriptRoot "..\dist\mb-worker-windows-amd64.exe") $binDst
 } elseif (Get-Command gh -ErrorAction SilentlyContinue) {
-  & gh release download latest -R nieyuanhong/mb -p "mb-worker-windows-amd64.exe" -O $binDst --clobber
+  & gh release download -R nieyuanhong/mb -p "mb-worker-windows-amd64.exe" -O $binDst --clobber
 } else {
   throw "Provide -WorkerBin path to mb-worker-windows-amd64.exe (or install/auth gh CLI)."
 }
