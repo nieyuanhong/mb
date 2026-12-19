@@ -168,6 +168,7 @@ Usage:
                                                 Atomic E2EE file upload (gzip + chunked + SHA256, up to 4 MiB)
   mb get    -to <queue> [-cwd <dir>] [-mkdir] <remote> <local|->
                                                 Atomic E2EE file download (gzip + chunked + SHA256, up to 4 MiB)
+  mb preset approve|list|run|log ...            SHA-256-locked local preset script runner (uses presets.toml)
   mb version                                    Show local mb version
   mb self-update [-tag latest] [-repo ...] [-force] [-dry-run]
                                                 Update local mb CLI from GitHub Release (with SHA256 + smoke test)
@@ -221,6 +222,8 @@ func main() {
 		cmdPut(args)
 	case "get":
 		cmdGet(args)
+	case "preset":
+		cmdPreset(args)
 	case "version", "-version", "--version":
 		cmdVersion()
 	case "self-update":
