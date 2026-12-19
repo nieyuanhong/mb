@@ -43,6 +43,7 @@ type Config struct {
 	AvailableShells    []string          `json:"available_shells"`     // allowlist of shells
 	GitBashExe         string            `json:"git_bash_exe"`         // Windows git-bash path
 	DefaultCwd         string            `json:"default_cwd"`          // default working dir
+	FileAllowedRoots   []string          `json:"file_allowed_roots,omitempty"` // optional allowlist of roots for file_put/file_get
 	LocalHTTPAllowlist map[string]string `json:"local_http_allowlist"` // e.g. {"app-api": "http://127.0.0.1:8080"}
 	AllowedFrom        []string          `json:"allowed_from"`         // optional sender ID allowlist (empty = any key holder)
 	Concurrency        int               `json:"concurrency"`          // max parallel exec/http tasks (default 2)
@@ -64,6 +65,8 @@ type Worker struct {
 	localHTTP     *http.Client
 	sem           chan struct{}
 	dispatch      chan struct{}
+	putMu         sync.Mutex
+	stagedPuts    map[string]*stagedPut
 }
 
 func New(cfg Config) (*Worker, error) {
@@ -333,6 +336,28 @@ func (w *Worker) handleEnvelope(ctx context.Context, srcRelay *client.RelayClien
 		} else {
 			defer func() { <-w.sem }()
 			replyBody = w.handleHTTPLocal(ctx, msg.Body)
+		}
+	case "file_put":
+		if !w.acquireExecSlot(ctx) {
+			replyBody = protocol.FilePutResponse{
+				OK:    false,
+				Node:  w.cfg.NodeName,
+				Error: fmt.Sprintf("worker busy: all %d execution slots in use", w.cfg.Concurrency),
+			}
+		} else {
+			defer func() { <-w.sem }()
+			replyBody = w.handleFilePut(msg.Body)
+		}
+	case "file_get":
+		if !w.acquireExecSlot(ctx) {
+			replyBody = protocol.FileGetResponse{
+				OK:    false,
+				Node:  w.cfg.NodeName,
+				Error: fmt.Sprintf("worker busy: all %d execution slots in use", w.cfg.Concurrency),
+			}
+		} else {
+			defer func() { <-w.sem }()
+			replyBody = w.handleFileGet(msg.Body)
 		}
 	case "upgrade":
 		if !w.acquireExecSlot(ctx) {

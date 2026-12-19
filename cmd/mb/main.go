@@ -164,6 +164,10 @@ Usage:
   mb exec   -to <queue> [-shell ...] [-cwd ...] [-timeout 90] [-ttl 120] [-stdin | -f <script>] [-json] [cmd...]
   mb batch  -to <queue> [-shell ...] [-cwd ...] [-stop-on-error] [-timeout 180] [-max-bytes 16384] [-step "name::cmd"... | -stdin | -f <json>] [-json]
   mb http   -to <queue> -service <name> -path </...> [-method GET|POST] [-body '...']
+  mb put    -to <queue> [-cwd <dir>] [-mkdir] [-mode 0644] <local|-> <remote>
+                                                Atomic E2EE file upload (gzip + chunked + SHA256, up to 4 MiB)
+  mb get    -to <queue> [-cwd <dir>] [-mkdir] <remote> <local|->
+                                                Atomic E2EE file download (gzip + chunked + SHA256, up to 4 MiB)
   mb version                                    Show local mb version
   mb self-update [-tag latest] [-repo ...] [-force] [-dry-run]
                                                 Update local mb CLI from GitHub Release (with SHA256 + smoke test)
@@ -213,6 +217,10 @@ func main() {
 		cmdBatch(args)
 	case "http":
 		cmdHTTP(args)
+	case "put":
+		cmdPut(args)
+	case "get":
+		cmdGet(args)
 	case "version", "-version", "--version":
 		cmdVersion()
 	case "self-update":

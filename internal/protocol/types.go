@@ -19,7 +19,7 @@ type Message struct {
 	From     string          `json:"from"`                // logical sender ID (e.g. "cli-work", "gemini-task")
 	ReplyTo  string          `json:"reply_to,omitempty"`  // ephemeral reply queue name
 	ReplyKey string          `json:"reply_key,omitempty"` // base64 32-byte one-time AEAD key for reply
-	Kind     string          `json:"kind"`                // "ping", "exec", "batch", "http_local", "upgrade", "reply"
+	Kind     string          `json:"kind"`                // "ping", "exec", "batch", "http_local", "file_put", "file_get", "upgrade", "reply"
 	Body     json.RawMessage `json:"body,omitempty"`
 }
 
@@ -141,6 +141,58 @@ type UpgradeResponse struct {
 	CLIStatus   string `json:"cli_status,omitempty"`
 	Restarting  bool   `json:"restarting"`
 	Message     string `json:"message,omitempty"`
+	Error       string `json:"error,omitempty"`
+	DurationMs  int64  `json:"duration_ms"`
+}
+
+// FilePutRequest is the body for Kind == "file_put" (atomic, chunked, E2EE file upload).
+type FilePutRequest struct {
+	Path        string `json:"path"`                   // target remote path (relative to cwd/default_cwd or absolute)
+	Cwd         string `json:"cwd,omitempty"`          // optional base directory for relative path
+	TransferID  string `json:"transfer_id,omitempty"`  // required when TotalChunks > 1
+	ChunkIndex  int    `json:"chunk_index,omitempty"`  // 0-based chunk index
+	TotalChunks int    `json:"total_chunks,omitempty"` // default 1
+	Encoding    string `json:"encoding,omitempty"`     // "raw" or "gzip" (applied to full stream before chunking)
+	DataB64     string `json:"data_b64"`               // base64 of this chunk
+	TotalSize   int64  `json:"total_size,omitempty"`   // expected uncompressed byte size
+	SHA256      string `json:"sha256,omitempty"`       // expected lowercase hex SHA-256 of uncompressed content
+	Mkdir       bool   `json:"mkdir,omitempty"`        // create missing parent directories
+	Mode        string `json:"mode,omitempty"`         // optional octal file mode (e.g. "0644", "0755")
+}
+
+// FilePutResponse is the body for Kind == "reply" to a file_put request.
+type FilePutResponse struct {
+	OK          bool   `json:"ok"`
+	Node        string `json:"node"`
+	Path        string `json:"path,omitempty"`
+	Bytes       int64  `json:"bytes,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	ChunkIndex  int    `json:"chunk_index,omitempty"`
+	TotalChunks int    `json:"total_chunks,omitempty"`
+	Complete    bool   `json:"complete,omitempty"`
+	Error       string `json:"error,omitempty"`
+	DurationMs  int64  `json:"duration_ms"`
+}
+
+// FileGetRequest is the body for Kind == "file_get" (stateless, chunked, E2EE file download).
+type FileGetRequest struct {
+	Path       string `json:"path"`                  // remote path (relative to cwd/default_cwd or absolute)
+	Cwd        string `json:"cwd,omitempty"`         // optional base directory for relative path
+	ChunkIndex int    `json:"chunk_index,omitempty"` // 0-based chunk index
+}
+
+// FileGetResponse is the body for Kind == "reply" to a file_get request.
+type FileGetResponse struct {
+	OK          bool   `json:"ok"`
+	Node        string `json:"node"`
+	Path        string `json:"path,omitempty"`
+	TotalSize   int64  `json:"total_size,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+	Encoding    string `json:"encoding,omitempty"` // "raw" or "gzip"
+	ChunkIndex  int    `json:"chunk_index,omitempty"`
+	TotalChunks int    `json:"total_chunks,omitempty"`
+	DataB64     string `json:"data_b64,omitempty"`
 	Error       string `json:"error,omitempty"`
 	DurationMs  int64  `json:"duration_ms"`
 }
