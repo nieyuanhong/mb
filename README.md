@@ -13,11 +13,8 @@
   - `mb exec -stdin` / `-f <script>`: avoids shell quote-escaping headaches.
   - `mb batch`: multiple steps in one RTT with per-step exit codes, output quotas, and optional `-stop-on-error`.
   - `mb put` / `mb get`: atomic E2EE file upload & download (gzip + 192 KiB chunking + SHA-256 verification, up to 4 MiB, with worker-side path guards and optional `file_allowed_roots`).
-- **Safe Self-Update with Automatic Rollback**: `# Atomic E2EE file upload / download (works over existing 512 KiB relays)
-mb put -to devbox -mkdir ./patch.diff /workspace/project/patch.diff
-mb get -to devbox /workspace/project/test.log - > ./test.log
-
-mb self-update` and `mb upgrade -to <node>` verify `SHA256SUMS.txt`, run pre-swap `-self-test -probe`, and keep/restore the previous binary if anything fails.
+  - `mb preset`: SHA-256-locked local allowlisted script runner (`approve` / `list` / `run` / `log`) with direct argv execution, `args_regex` validation, non-blocking locks, hard timeouts, and full log capture.
+- **Safe Self-Update with Automatic Rollback**: `mb self-update` and `mb upgrade -to <node>` verify `SHA256SUMS.txt`, run pre-swap `-self-test -probe`, and keep/restore the previous binary if anything fails.
 
 ## Quick Start
 
@@ -94,6 +91,10 @@ mb batch -to devbox -stop-on-error \
   -step "status::git status -sb" \
   -step "test::go test ./..."
 
+# Atomic E2EE file upload / download (works over existing 512 KiB relays)
+mb put -to devbox -mkdir ./patch.diff /workspace/project/patch.diff
+mb get -to devbox /workspace/project/test.log - > ./test.log
+
 # Proxy to a whitelisted local HTTP service on the node
 mb http -to devbox -service app-api -path /health
 
@@ -102,6 +103,70 @@ mb version
 mb self-update
 mb upgrade -to devbox
 ```
+
+## `mb put` / `mb get` Path Resolution
+
+In `internal/worker/file.go` (`resolveAndValidateFilePath`), remote paths are resolved strictly as follows:
+
+- **No `~` expansion**: Paths starting with `~` are **not** expanded to the home directory and are treated as relative paths.
+- **Absolute paths**: Used directly (subject to the denied-path policy, symlink resolution via `EvalSymlinks`, and optional `file_allowed_roots`).
+- **Relative paths**: Joined against the first non-empty base directory in order:
+  1. Request `-cwd`
+  2. Worker config `default_cwd` (`mb-worker.json`; `/workspace` is only a README example, not hardcoded)
+  3. Worker process `os.Getwd()` (e.g. systemd `WorkingDirectory`)
+
+**Recommendation**: Always pass explicit absolute paths (or an explicit `-cwd` with a relative path) to `mb put` / `mb get`.
+
+## Preset Runner (`mb preset`)
+
+`mb preset` executes pre-approved, SHA-256-locked local scripts via direct argv `exec` (no shell interpolation), keeping sensitive or repetitive operations allowlisted on-host.
+
+### Config Isolation (`presets.toml`)
+
+Config directory resolution precedence:
+1. `--config-dir <dir>` flag
+2. `MB_CONFIG_DIR` environment variable
+3. Binary-name default: `~/.config/mb-next/` when invoked as `mb-next` (for side-by-side testing), otherwise `~/.config/mb/`.
+
+Each entry in `presets.toml` is stored under `[presets.<name>]` and written atomically (`0600`):
+- `name`: preset identifier (`[a-zA-Z0-9._-]`, 1–64 chars)
+- `script`: absolute path to executable script
+- `sha256`: lowercase hex SHA-256 digest locked at approval time
+- `cwd`: working directory (defaults to the script's parent directory)
+- `timeout_sec`: hard timeout in seconds (default `60`, range `1`–`3600`)
+- `args_regex`: optional regex that every `--arg` value must match (if omitted, passing any arg is rejected)
+- `enabled`: boolean (default `true`)
+
+### Subcommands
+
+```bash
+# Approve a script and lock its SHA-256
+mb preset approve git-status /abs/path/to/git-status.sh --cwd /abs/repo --timeout 30
+mb preset approve cargo-test /abs/path/to/cargo-test.sh --timeout 300 --args-regex '^[a-zA-Z0-9_:-]+$'
+
+# List approved presets
+mb preset list
+
+# Run a preset (verifies enabled, sha256, args_regex; acquires non-blocking per-preset lock;
+# enforces timeout_sec hard kill; writes full stdout+stderr to logs/<job_id>.log; returns tail 30 lines)
+mb preset run git-status
+mb preset run cargo-test --arg core::unit_1
+
+# Read full or trailing log for a job
+mb preset log <job_id>
+mb preset log <job_id> --tail 50
+
+# Side-by-side isolated test using mb-next binary
+MB_CONFIG_DIR=~/.config/mb-next mb-next preset list
+```
+
+Machine-readable error codes returned on failure: `not_found`, `disabled`, `sha256_mismatch`, `invalid_arg`, `busy`, `timeout`, `exec_failed`, `invalid_input`.
+
+## 3-Tier Remote Execution Pattern
+
+1. **Tier 1 — Allowlisted Presets (`mb preset`)**: Preferred for sensitive, stateful, or high-frequency operations (builds, tests, fast-forward pulls, restarts). Scripts live on-host, are SHA-256-locked via `presets.toml`, accept only regex-validated `--arg` values, hold a non-blocking lock, and enforce hard timeouts (`1`–`3600s`).
+2. **Tier 2 — Short Read-Only `mb exec` / `mb batch`**: Lightweight inspections, status checks, and diagnostics within the 64 KiB output cap.
+3. **No Zero-Approval Auto-Exec**: Never automatically execute arbitrary scripts pushed over `mb put` without explicit human approval (`mb preset approve` locks the script's exact SHA-256).
 
 ## Building from Source
 
