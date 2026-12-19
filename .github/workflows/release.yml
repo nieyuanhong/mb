@@ -1,4 +1,4 @@
-name: Build and Release Mailbox (mb)
+name: Build and Release mb
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. mb-v1.0.0)"
+        description: "Release tag to create or update (e.g. v1.0.0)"
         required: true
         type: string
 
@@ -29,7 +29,7 @@ jobs:
           cache: false
 
       - name: Run unit tests
-                run: go test -v -count=1 ./...
+        run: go test -v -count=1 ./...
 
       - name: Determine release tag and commit
         id: meta
@@ -44,7 +44,7 @@ jobs:
           echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Cross-compile static binaries
-                env:
+        env:
           TAG: ${{ steps.meta.outputs.tag }}
           SHA: ${{ steps.meta.outputs.sha }}
         run: |
@@ -77,7 +77,7 @@ jobs:
           else
             gh release create "${TAG}" \
               --target "${{ github.sha }}" \
-              --title "Mailbox ${TAG} (${SHA})" \
+              --title "mb ${TAG} (${SHA})" \
               --notes "Automated build from \`${SHA}\` (Go 1.24, \`CGO_ENABLED=0\`, all unit tests passed). Includes \`SHA256SUMS.txt\` for verified self-update." \
               dist/*
           fi
