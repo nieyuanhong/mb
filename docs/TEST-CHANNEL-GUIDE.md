@@ -172,6 +172,11 @@ cat tests/rightnow/.reports/check_toolchain-3f8a91c2.json
 - **边界防护**：内置 1 拍（10–20ms）写入稳定性检查避免抓取半截脚本；内存 `completed` 去重避免重复派发；遇到 `busy` 或瞬时网络错按 5 秒退避最多重试 3 次，不会每 10ms 打爆远端。
 - **重要纪律**：调用 `mb test wait` 时**永远不要在命令行传 `.ps1`/`.py`/`.sh` 脚本文件名**，一律跑无参 `mb test wait`（或 `mb test wait -weight light`）。
 
+### 备用：本地沙箱通道（`-pool local`，临时备用）
+
+- 沙箱内日常脚本**默认走直接模式**（直接执行 `python3` / `bash` / `go test` / `cargo test`，零弹窗、零额外开销）。
+- 如需在本机复用 `.reports/<job_id>.json` 结构化报告或后台热监听，可临时绑定本地备用通道：`mb test bind -pool local -dir tests/local`，随后 `mb test wait` / `mb test watch -daemon` 会在本机临时目录直接执行并输出同格式报告（`node: "local"`）。
+
 ### 案例 3：中途丢失绑定时的处理
 
 如果项目里没有 `.mb-test-binding.json`（例如新建了 worktree 或切换了工作目录），`mb test wait` / `mb test status` 会明确报错：
