@@ -4,6 +4,39 @@
 
 ## 1. 一分钟看懂整体架构
 
+```mermaid
+flowchart LR
+  subgraph Sandbox["沙箱 / 大模型侧（生产者，不指定设备）"]
+    W["1. 写临时脚本<br/>tests/rightnow/*.ps1|.py|.sh"]
+    D["2. mb test watch -daemon<br/>(10-20ms 扫描, 15m 空闲退出)<br/>或无参 mb test wait"]
+    S["单文件状态机<br/>.reports/_state.json<br/>(心跳 + 活跃任务表)"]
+    R["5. 原子落盘报告<br/>.reports/&lt;job_id&gt;.json<br/>(长轮询/直接读取)"]
+    W --> D
+    D <--> S
+    D --> R
+  end
+
+  subgraph Relay["盲中继（零 E2EE 密钥）"]
+    M["mb-relay<br/>长轮询即时唤醒"]
+  end
+
+  subgraph Worker["隔离消费节点（如 home-runner）"]
+    C["3. enable_test_consumer: true<br/>校验 SHA-256 + 扩展名白名单<br/>+ 实时内存守卫 (90% / 512MB)"]
+    E["4. 临时目录执行<br/>跑完自动清理 + 进程树强杀"]
+    C --> E
+  end
+
+  subgraph Fallback["低频 / 重型兜底通道"]
+    G["GitHub 通道<br/>(push 分支 / CI / 15s 兜底)"]
+  end
+
+  D -- "主通道: E2EE test_run" --> M
+  M -- "零延迟推送" --> C
+  E -- "结构化 JSON 回执" --> M
+  M --> D
+  Sandbox -. "长时回归 / 中继不可达" .-> G
+```
+
 `mb` 采用 **双通道 + 生产者/消费者解耦 + 分级资源守卫** 设计：
 
 1. **高频即时通道（`mb` 盲中继长轮询，默认首选）**
