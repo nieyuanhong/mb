@@ -58,8 +58,8 @@ func testUsage() {
 Usage:
   mb test bind   -pool <queue|local> [-dir tests/rightnow] [-timeout 60] [-weight normal] [-no-ping]
                  Bind current project to a consumer pool (writes .mb-test-binding.json once)
-  mb test watch  [-daemon] [-scan-ms 20] [-timeout 60] [-weight normal] [-idle 15m]
-                 Watch tests/rightnow/ (default 20ms), maintain single _state.json heartbeat+active, auto-run new scripts
+  mb test watch  [-daemon] [-single] [-scan-ms 20] [-timeout 60] [-weight normal] [-idle 15m]
+                 Global single-daemon watcher for all bound projects (auto-registered via bind), or -single for current project only
   mb test wait   [-timeout 60] [-weight normal] [-force] [-json]
                  Idempotently reconcile tests/rightnow/ -> bound pool and write .reports/<job_id>.json (never pass script filenames)
   mb test status [-job <id>] [-local-only] [-json]
@@ -313,6 +313,12 @@ func cmdTestBind(args []string) {
 		"test_dir":     b.Dir,
 		"reports_dir":  filepath.Join(b.Dir, testReportsSubdir),
 	}
+	if cfgDir, cfgErr := resolveWatchConfigDir(); cfgErr == nil {
+		if regPath, regErr := registerWatchProject(cfgDir, rootDir); regErr == nil {
+			out["registered"] = true
+			out["registry_file"] = regPath
+		}
+	}
 
 	if isLocalTestPool(targetPool) {
 		out["mode"] = "local"
@@ -417,7 +423,8 @@ func cmdTestWait(args []string) {
 	// If a live watcher is active (_state.json heartbeat fresh) and not -force,
 	// let the watcher finish in-flight jobs by long-polling .reports/<job_id>.json cleanly.
 	if len(pendingIdx) > 0 && !*force {
-		if ws, wsErr := readWatchState(testDir); wsErr == nil && isWatchStateFresh(ws, time.Now().UnixMilli()) {
+		cfgDir, _ := resolveWatchConfigDir()
+		if isAnyWatcherFreshForDir(cfgDir, testDir, time.Now().UnixMilli()) {
 			waitDeadline := time.Now().Add(time.Duration(effTimeout+25) * time.Second)
 			for len(pendingIdx) > 0 && time.Now().Before(waitDeadline) {
 				var stillPending []int
@@ -438,7 +445,7 @@ func cmdTestWait(args []string) {
 					break
 				}
 				// If watcher heartbeat went stale, fall back immediately to direct dispatch.
-				if curWS, curErr := readWatchState(testDir); curErr != nil || !isWatchStateFresh(curWS, time.Now().UnixMilli()) {
+				if !isAnyWatcherFreshForDir(cfgDir, testDir, time.Now().UnixMilli()) {
 					break
 				}
 				time.Sleep(50 * time.Millisecond)
@@ -643,6 +650,10 @@ func cmdTestStatus(args []string) {
 	}
 	if ws, wsErr := readWatchState(testDir); wsErr == nil && isWatchStateFresh(ws, time.Now().UnixMilli()) {
 		out["watcher"] = ws
+	} else if cfgDir, cfgErr := resolveWatchConfigDir(); cfgErr == nil {
+		if gst, gErr := readGlobalWatchState(cfgDir); gErr == nil && isGlobalWatchStateFresh(gst, time.Now().UnixMilli()) {
+			out["global_watcher"] = gst
+		}
 	}
 	if remoteResp != nil {
 		out["remote"] = remoteResp

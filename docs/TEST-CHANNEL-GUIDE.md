@@ -163,9 +163,11 @@ cat tests/rightnow/.reports/check_toolchain-3f8a91c2.json
 
 > **幂等特性**：如果脚本内容没改，再次运行 `mb test wait` 会直接复用已有报告，不会重复执行；修改脚本内容后 `sha256` 变化，会自动生成新的 `job_id` 并重新执行。如需强制重跑同一份脚本，可加 `-force`。
 
-### 监听模式（`mb test watch`）与单文件状态机 `_state.json`
+### 全局监听模式（`mb test watch -daemon`）与目录注册表
 
-高频连续修改测试脚本时，用 `mb test watch -daemon` 一键脱离后台启动（默认 `20ms` 扫描、支持 `-scan-ms 10`，空闲 `15m` 自动退出，沙箱内绝不阻塞）：
+高频连续修改测试脚本或跨兄弟项目开发时，开场只需执行一次 `mb test watch -daemon` 即可拉起**全局单守护进程**（默认 `20ms` 扫描、支持 `-scan-ms 10`，空闲 `15m` 自动退出，保留 `-single` 仅盯单项目）：
+- **自动目录注册表**：每次 `mb test bind` 自动把项目根目录登记到 `~/.config/mb/watch-registry.json`，全局监听 20ms 内热加载生效，各项目严格按各自的 `.mb-test-binding.json` 路由到对应池（远端池 / `local` 互不串台）。
+- **全局单文件状态机**：原子维护 `~/.config/mb/watch-state.json`（含 `pid`、`heartbeat_unix_ms`、`projects` 监听列表、`active` 活跃任务表），一眼可核对当前监听的全部目录。
 - **单文件探活 + 活跃态**：原子维护 `tests/rightnow/.reports/_state.json`（含 `pid`、`heartbeat_unix_ms`、`active` 活跃任务表），不再分散多个 `.heartbeat`/`.running` 零碎文件。
 - **自动防重与休眠恢复**：重复启动时若检测到 `_state.json` 心跳新鲜（`< 5s`）会自动和平退出（`already_running: true`）；若沙箱休眠导致心跳过期，下次启动自动接管，无需手动清锁。
 - **原子报告长轮询**：最终报告 `.reports/<job_id>.json` 通过临时文件 + `os.Rename` 原子落盘，大模型可直接对报告文件做长轮询（同时检查 `_state.json` 心跳是否新鲜），看到文件即代表完整输出完毕。

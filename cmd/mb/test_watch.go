@@ -343,17 +343,36 @@ func (tw *testWatcher) Run(ctx context.Context) {
 
 func cmdTestWatch(args []string) {
 	fs := flag.NewFlagSet("test watch", flag.ExitOnError)
-	bindingFile := fs.String("file", "", "Optional explicit binding file path")
+	bindingFile := fs.String("file", "", "Optional explicit binding file path (implies -single)")
+	single := fs.Bool("single", false, "Watch only the current project instead of all registered projects globally")
 	scanMs := fs.Int("scan-ms", defaultWatchScanMs, "Local directory scan interval in ms (10..2000)")
 	heartbeatMs := fs.Int("heartbeat-ms", defaultWatchHeartbeatMs, "State file heartbeat interval in ms (250..5000)")
 	timeoutSec := fs.Int("timeout", 0, "Override per-script timeout seconds (1..120)")
 	weight := fs.String("weight", "", "Override task weight (light|normal|heavy)")
 	idle := fs.Duration("idle", defaultWatchIdle, "Auto-exit after idle duration (default 15m; 0 = run until stopped)")
-	daemon := fs.Bool("daemon", false, "Detach into background (Setsid) and return immediately once _state.json is live")
+	daemon := fs.Bool("daemon", false, "Detach into background (Setsid) and return immediately once state file is live")
 	keyHex := fs.String("key", "", "Optional explicit 64-hex queue key")
 	relayURL := fs.String("relay", "", "Override relay URL (single endpoint)")
 	token := fs.String("token", "", "Override MB_INGRESS_TOKEN")
 	_ = fs.Parse(args)
+
+	if *scanMs < minWatchScanMs {
+		*scanMs = minWatchScanMs
+	}
+	if *scanMs > maxWatchScanMs {
+		*scanMs = maxWatchScanMs
+	}
+	if *heartbeatMs < 250 {
+		*heartbeatMs = 250
+	}
+	if *heartbeatMs > 5000 {
+		*heartbeatMs = 5000
+	}
+
+	if !*single && strings.TrimSpace(*bindingFile) == "" {
+		cmdTestWatchGlobal(*scanMs, *heartbeatMs, *timeoutSec, *weight, *idle, *daemon, *keyHex, *relayURL, *token)
+		return
+	}
 
 	b, rootDir, _, err := loadTestBinding(*bindingFile)
 	if err != nil {
@@ -409,7 +428,7 @@ func cmdTestWatch(args []string) {
 		if err != nil {
 			fatal(fmt.Errorf("resolve executable: %w", err))
 		}
-		childArgs := []string{"test", "watch",
+		childArgs := []string{"test", "watch", "-single",
 			"-scan-ms", fmt.Sprintf("%d", *scanMs),
 			"-heartbeat-ms", fmt.Sprintf("%d", *heartbeatMs),
 			"-idle", (*idle).String(),
@@ -550,4 +569,143 @@ func makeRelayTestDispatch(sc *client.SmartClient, key []byte, pool string, time
 		}
 		return resp
 	}
+}
+
+func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle time.Duration, daemon bool, keyHex, relayURL, token string) {
+	cfgDir, err := resolveWatchConfigDir()
+	if err != nil {
+		fatal(err)
+	}
+	if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		fatal(err)
+	}
+	// If invoked inside a project that already has .mb-test-binding.json, ensure it is registered.
+	if _, rootDir, _, bErr := loadTestBinding(""); bErr == nil {
+		_, _ = registerWatchProject(cfgDir, rootDir)
+	}
+
+	// Single-instance guard using global watch-state.json heartbeat freshness.
+	if existing, err := readGlobalWatchState(cfgDir); err == nil {
+		if existing.PID != os.Getpid() && isGlobalWatchStateFresh(existing, time.Now().UnixMilli()) {
+			printJSON(map[string]any{
+				"ok":              true,
+				"already_running": true,
+				"mode":            "global",
+				"pid":             existing.PID,
+				"state_file":      globalWatchStatePath(cfgDir),
+				"registry_file":   watchRegistryPath(cfgDir),
+				"projects":        existing.Projects,
+			})
+			return
+		}
+	}
+
+	if daemon {
+		exe, err := os.Executable()
+		if err != nil {
+			fatal(fmt.Errorf("resolve executable: %w", err))
+		}
+		childArgs := []string{"test", "watch",
+			"-scan-ms", fmt.Sprintf("%d", scanMs),
+			"-heartbeat-ms", fmt.Sprintf("%d", heartbeatMs),
+			"-idle", idle.String(),
+		}
+		if timeoutSec > 0 {
+			childArgs = append(childArgs, "-timeout", fmt.Sprintf("%d", timeoutSec))
+		}
+		if strings.TrimSpace(weight) != "" {
+			childArgs = append(childArgs, "-weight", weight)
+		}
+		if strings.TrimSpace(keyHex) != "" {
+			childArgs = append(childArgs, "-key", keyHex)
+		}
+		if strings.TrimSpace(relayURL) != "" {
+			childArgs = append(childArgs, "-relay", relayURL)
+		}
+		if strings.TrimSpace(token) != "" {
+			childArgs = append(childArgs, "-token", token)
+		}
+
+		logPath := filepath.Join(cfgDir, globalWatchLogFilename)
+		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			fatal(fmt.Errorf("open global watch log: %w", err))
+		}
+		devNull, _ := os.Open(os.DevNull)
+		cmd := exec.Command(exe, childArgs...)
+		cmd.Stdin = devNull
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		configureDetachedProcess(cmd)
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			if devNull != nil {
+				_ = devNull.Close()
+			}
+			fatal(fmt.Errorf("start detached global watcher: %w", err))
+		}
+		childPID := cmd.Process.Pid
+		_ = cmd.Process.Release()
+		_ = logFile.Close()
+		if devNull != nil {
+			_ = devNull.Close()
+		}
+
+		var liveState *GlobalWatchState
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if st, err := readGlobalWatchState(cfgDir); err == nil && st.PID == childPID && isGlobalWatchStateFresh(st, time.Now().UnixMilli()) {
+				liveState = st
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		out := map[string]any{
+			"ok":            true,
+			"daemon":        true,
+			"mode":          "global",
+			"pid":           childPID,
+			"scan_ms":       scanMs,
+			"idle":          idle.String(),
+			"state_file":    globalWatchStatePath(cfgDir),
+			"registry_file": watchRegistryPath(cfgDir),
+			"log_file":      logPath,
+		}
+		if liveState != nil {
+			out["projects"] = liveState.Projects
+		}
+		printJSON(out)
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	gw := &globalTestWatcher{
+		cfgDir:          cfgDir,
+		scanMs:          scanMs,
+		heartbeatMs:     heartbeatMs,
+		timeoutOverride: timeoutSec,
+		weightOverride:  weight,
+		idleTimeout:     idle,
+		projects:        make(map[string]*watchedProjectRuntime),
+		active:          make(map[string]TestWatchActiveJob),
+		sem:             make(chan struct{}, maxGlobalWatchParallel),
+		dispatchFactory: func(rootDir string, b TestBinding, effTimeout int) (testDispatchFunc, error) {
+			if isLocalTestPool(b.Pool) {
+				return func(ctx context.Context, req protocol.TestRunRequest) protocol.TestRunResponse {
+					return runLocalTestScript(ctx, rootDir, req)
+				}, nil
+			}
+			key, err := resolveQueueKey(b.Pool, keyHex)
+			if err != nil {
+				return nil, err
+			}
+			sc := buildSmartClient(relayURL, token)
+			return makeRelayTestDispatch(sc, key, b.Pool, effTimeout), nil
+		},
+	}
+	fmt.Fprintf(os.Stderr, "[mb test watch global] pid=%d scan=%dms state=%s registry=%s\n",
+		os.Getpid(), scanMs, globalWatchStatePath(cfgDir), watchRegistryPath(cfgDir))
+	gw.Run(ctx)
 }
