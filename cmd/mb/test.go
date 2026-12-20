@@ -58,7 +58,7 @@ func testUsage() {
 Usage:
   mb test bind   -pool <queue> [-dir tests/rightnow] [-timeout 60] [-weight normal] [-no-ping]
                  Bind current project to a consumer pool (writes .mb-test-binding.json once)
-  mb test watch  [-scan-ms 20] [-timeout 60] [-weight normal] [-idle 0]
+  mb test watch  [-daemon] [-scan-ms 20] [-timeout 60] [-weight normal] [-idle 15m]
                  Watch tests/rightnow/ (default 20ms), maintain single _state.json heartbeat+active, auto-run new scripts
   mb test wait   [-timeout 60] [-weight normal] [-force] [-json]
                  Idempotently reconcile tests/rightnow/ -> bound pool and write .reports/<job_id>.json (never pass script filenames)

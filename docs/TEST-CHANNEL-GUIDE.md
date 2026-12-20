@@ -107,7 +107,7 @@ EOF
 mb test wait -weight light
 
 # 方式 B：高频连续调试时，后台拉起 10–20ms 监听（自动维护单个 _state.json 心跳+活跃表，写脚本即自动跑完落盘报告）
-mb test watch -scan-ms 10 -weight light
+mb test watch -daemon -scan-ms 10 -weight light
 ```
 
 典型输出：
@@ -132,7 +132,7 @@ cat tests/rightnow/.reports/check_toolchain-3f8a91c2.json
 
 ### 监听模式（`mb test watch`）与单文件状态机 `_state.json`
 
-高频连续修改测试脚本时，可后台启动 `mb test watch`（默认 `20ms` 扫描，支持 `-scan-ms 10`）：
+高频连续修改测试脚本时，用 `mb test watch -daemon` 一键脱离后台启动（默认 `20ms` 扫描、支持 `-scan-ms 10`，空闲 `15m` 自动退出，沙箱内绝不阻塞）：
 - **单文件探活 + 活跃态**：原子维护 `tests/rightnow/.reports/_state.json`（含 `pid`、`heartbeat_unix_ms`、`active` 活跃任务表），不再分散多个 `.heartbeat`/`.running` 零碎文件。
 - **自动防重与休眠恢复**：重复启动时若检测到 `_state.json` 心跳新鲜（`< 5s`）会自动和平退出（`already_running: true`）；若沙箱休眠导致心跳过期，下次启动自动接管，无需手动清锁。
 - **原子报告长轮询**：最终报告 `.reports/<job_id>.json` 通过临时文件 + `os.Rename` 原子落盘，大模型可直接对报告文件做长轮询（同时检查 `_state.json` 心跳是否新鲜），看到文件即代表完整输出完毕。

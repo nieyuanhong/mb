@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
@@ -27,6 +28,7 @@ const (
 	minWatchScanMs          = 10
 	maxWatchScanMs          = 2000
 	defaultWatchHeartbeatMs = 1000
+	defaultWatchIdle        = 15 * time.Minute
 	watchFreshnessWindowMs  = 5000
 	transientRetryCooldown  = 5 * time.Second
 	maxTransientRetries     = 3
@@ -346,7 +348,8 @@ func cmdTestWatch(args []string) {
 	heartbeatMs := fs.Int("heartbeat-ms", defaultWatchHeartbeatMs, "State file heartbeat interval in ms (250..5000)")
 	timeoutSec := fs.Int("timeout", 0, "Override per-script timeout seconds (1..120)")
 	weight := fs.String("weight", "", "Override task weight (light|normal|heavy)")
-	idle := fs.Duration("idle", 0, "Optional auto-exit after idle duration (e.g. 15m; 0 = run until stopped)")
+	idle := fs.Duration("idle", defaultWatchIdle, "Auto-exit after idle duration (default 15m; 0 = run until stopped)")
+	daemon := fs.Bool("daemon", false, "Detach into background (Setsid) and return immediately once _state.json is live")
 	keyHex := fs.String("key", "", "Optional explicit 64-hex queue key")
 	relayURL := fs.String("relay", "", "Override relay URL (single endpoint)")
 	token := fs.String("token", "", "Override MB_INGRESS_TOKEN")
@@ -398,6 +401,82 @@ func cmdTestWatch(args []string) {
 	effWeight := b.DefaultWeight
 	if strings.TrimSpace(*weight) != "" {
 		effWeight = strings.TrimSpace(*weight)
+	}
+
+
+	if *daemon {
+		exe, err := os.Executable()
+		if err != nil {
+			fatal(fmt.Errorf("resolve executable: %w", err))
+		}
+		childArgs := []string{"test", "watch",
+			"-scan-ms", fmt.Sprintf("%d", *scanMs),
+			"-heartbeat-ms", fmt.Sprintf("%d", *heartbeatMs),
+			"-idle", (*idle).String(),
+		}
+		if strings.TrimSpace(*bindingFile) != "" {
+			childArgs = append(childArgs, "-file", *bindingFile)
+		}
+		if *timeoutSec > 0 {
+			childArgs = append(childArgs, "-timeout", fmt.Sprintf("%d", *timeoutSec))
+		}
+		if strings.TrimSpace(*weight) != "" {
+			childArgs = append(childArgs, "-weight", *weight)
+		}
+		if strings.TrimSpace(*keyHex) != "" {
+			childArgs = append(childArgs, "-key", *keyHex)
+		}
+		if strings.TrimSpace(*relayURL) != "" {
+			childArgs = append(childArgs, "-relay", *relayURL)
+		}
+		if strings.TrimSpace(*token) != "" {
+			childArgs = append(childArgs, "-token", *token)
+		}
+
+		logPath := filepath.Join(testDir, testReportsSubdir, "_watch.log")
+		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			fatal(fmt.Errorf("open watch log: %w", err))
+		}
+		devNull, _ := os.Open(os.DevNull)
+		cmd := exec.Command(exe, childArgs...)
+		cmd.Stdin = devNull
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		configureDetachedProcess(cmd)
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			if devNull != nil {
+				_ = devNull.Close()
+			}
+			fatal(fmt.Errorf("start detached watcher: %w", err))
+		}
+		childPID := cmd.Process.Pid
+		_ = cmd.Process.Release()
+		_ = logFile.Close()
+		if devNull != nil {
+			_ = devNull.Close()
+		}
+
+		// Wait briefly for child to write fresh _state.json.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if st, err := readWatchState(testDir); err == nil && st.PID == childPID && isWatchStateFresh(st, time.Now().UnixMilli()) {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		printJSON(map[string]any{
+			"ok":         true,
+			"daemon":     true,
+			"pid":        childPID,
+			"pool":       b.Pool,
+			"scan_ms":    *scanMs,
+			"idle":       (*idle).String(),
+			"state_file": filepath.ToSlash(filepath.Join(b.Dir, testReportsSubdir, watchStateFilename)),
+			"log_file":   filepath.ToSlash(filepath.Join(b.Dir, testReportsSubdir, "_watch.log")),
+		})
+		return
 	}
 
 	key, err := resolveQueueKey(b.Pool, *keyHex)
