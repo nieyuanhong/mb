@@ -479,11 +479,19 @@ func cmdTestWatch(args []string) {
 		return
 	}
 
-	key, err := resolveQueueKey(b.Pool, *keyHex)
-	if err != nil {
-		fatal(err)
+	var dispatchFn testDispatchFunc
+	if isLocalTestPool(b.Pool) {
+		dispatchFn = func(ctx context.Context, req protocol.TestRunRequest) protocol.TestRunResponse {
+			return runLocalTestScript(ctx, rootDir, req)
+		}
+	} else {
+		key, err := resolveQueueKey(b.Pool, *keyHex)
+		if err != nil {
+			fatal(err)
+		}
+		sc := buildSmartClient(*relayURL, *token)
+		dispatchFn = makeRelayTestDispatch(sc, key, b.Pool, effTimeout)
 	}
-	sc := buildSmartClient(*relayURL, *token)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -502,7 +510,7 @@ func cmdTestWatch(args []string) {
 		retries:     make(map[string]retryRecord),
 		seen:        make(map[string]fileStabilityEntry),
 		sem:         make(chan struct{}, maxTestSyncParallel),
-		dispatchFn:  makeRelayTestDispatch(sc, key, b.Pool, effTimeout),
+		dispatchFn:  dispatchFn,
 	}
 
 	fmt.Fprintf(os.Stderr, "[mb test watch] pid=%d pool=%s dir=%s scan=%dms state=%s\n",

@@ -2,7 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"runtime"
+	"strings"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -121,5 +126,48 @@ func TestWatcherSingleStateFileAndAtomicReport(t *testing.T) {
 	// Own _state.json should be cleaned up on graceful shutdown.
 	if _, err := os.Stat(watchStatePath(testDir)); !os.IsNotExist(err) {
 		t.Fatalf("expected _state.json removed on clean shutdown, got err=%v", err)
+	}
+}
+
+func TestLocalTestScriptExecution(t *testing.T) {
+	if !isLocalTestPool("local") || !isLocalTestPool("pool:local") || !isLocalTestPool(" LOCAL ") {
+		t.Fatalf("expected local pool variants to match")
+	}
+	if isLocalTestPool("pool:windows-sandbox") {
+		t.Fatalf("unexpected match for remote pool")
+	}
+
+	// Unsupported extension should be rejected cleanly.
+	bad := runLocalTestScript(context.Background(), t.TempDir(), protocol.TestRunRequest{
+		JobID:      "bad-1",
+		Filename:   "bad.rb",
+		ContentB64: base64.StdEncoding.EncodeToString([]byte("puts 1")),
+	})
+	if bad.OK || bad.Status != "rejected" || bad.Node != "local" {
+		t.Fatalf("expected rejected response for .rb, got %+v", bad)
+	}
+
+	// Happy path using a shell script on Unix (or python on Windows).
+	filename := "hello_local.sh"
+	script := []byte("echo LOCAL_POOL_OK\n")
+	if runtime.GOOS == "windows" {
+		filename = "hello_local.py"
+		script = []byte("print('LOCAL_POOL_OK')\n")
+	}
+	sum := sha256.Sum256(script)
+	shaHex := hex.EncodeToString(sum[:])
+
+	resp := runLocalTestScript(context.Background(), t.TempDir(), protocol.TestRunRequest{
+		JobID:      "hello-local-1",
+		Filename:   filename,
+		ContentB64: base64.StdEncoding.EncodeToString(script),
+		SHA256:     shaHex,
+		Timeout:    15,
+	})
+	if !resp.OK || resp.Status != "ok" || resp.ExitCode != 0 || resp.Node != "local" {
+		t.Fatalf("expected ok local execution, got %+v", resp)
+	}
+	if !strings.Contains(resp.Output, "LOCAL_POOL_OK") {
+		t.Fatalf("expected LOCAL_POOL_OK in output, got %q", resp.Output)
 	}
 }

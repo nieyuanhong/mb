@@ -56,7 +56,7 @@ func testUsage() {
 	fmt.Fprintf(os.Stderr, `mb test - Decoupled Producer-Consumer Temporary Test Channel
 
 Usage:
-  mb test bind   -pool <queue> [-dir tests/rightnow] [-timeout 60] [-weight normal] [-no-ping]
+  mb test bind   -pool <queue|local> [-dir tests/rightnow] [-timeout 60] [-weight normal] [-no-ping]
                  Bind current project to a consumer pool (writes .mb-test-binding.json once)
   mb test watch  [-daemon] [-scan-ms 20] [-timeout 60] [-weight normal] [-idle 15m]
                  Watch tests/rightnow/ (default 20ms), maintain single _state.json heartbeat+active, auto-run new scripts
@@ -314,7 +314,9 @@ func cmdTestBind(args []string) {
 		"reports_dir":  filepath.Join(b.Dir, testReportsSubdir),
 	}
 
-	if !*noPing {
+	if isLocalTestPool(targetPool) {
+		out["mode"] = "local"
+	} else if !*noPing {
 		key, err := resolveQueueKey(targetPool, *keyHex)
 		if err != nil {
 			out["probe_warning"] = err.Error()
@@ -445,11 +447,19 @@ func cmdTestWait(args []string) {
 	}
 
 	if len(pendingIdx) > 0 {
-		key, err := resolveQueueKey(b.Pool, *keyHex)
-		if err != nil {
-			fatal(err)
+		var dispatchFn testDispatchFunc
+		if isLocalTestPool(b.Pool) {
+			dispatchFn = func(ctx context.Context, req protocol.TestRunRequest) protocol.TestRunResponse {
+				return runLocalTestScript(ctx, rootDir, req)
+			}
+		} else {
+			key, err := resolveQueueKey(b.Pool, *keyHex)
+			if err != nil {
+				fatal(err)
+			}
+			sc := buildSmartClient(*relayURL, *token)
+			dispatchFn = makeRelayTestDispatch(sc, key, b.Pool, effTimeout)
 		}
-		sc := buildSmartClient(*relayURL, *token)
 		sem := make(chan struct{}, maxTestSyncParallel)
 		var wg sync.WaitGroup
 		var mu sync.Mutex
@@ -470,33 +480,7 @@ func cmdTestWait(args []string) {
 					Timeout:    effTimeout,
 					Weight:     effWeight,
 				}
-				waitDur := time.Duration(effTimeout+25) * time.Second
-				ctx, cancel := context.WithTimeout(context.Background(), waitDur+10*time.Second)
-				defer cancel()
-
-				reply, _, err := sc.RoundTrip(ctx, key, b.Pool, defaultSenderID(), "test_run", req, effTimeout+30, waitDur)
-				var resp protocol.TestRunResponse
-				if err != nil {
-					resp = protocol.TestRunResponse{
-						OK:       false,
-						JobID:    s.JobID,
-						Filename: s.Filename,
-						SHA256:   s.SHA256,
-						Status:   "error",
-						ExitCode: 1,
-						Error:    err.Error(),
-					}
-				} else if uErr := json.Unmarshal(reply.Body, &resp); uErr != nil {
-					resp = protocol.TestRunResponse{
-						OK:       false,
-						JobID:    s.JobID,
-						Filename: s.Filename,
-						SHA256:   s.SHA256,
-						Status:   "error",
-						ExitCode: 1,
-						Error:    "decode test_run response: " + uErr.Error(),
-					}
-				}
+				resp := dispatchFn(context.Background(), req)
 				if resp.JobID == "" {
 					resp.JobID = s.JobID
 				}
@@ -625,7 +609,8 @@ func cmdTestStatus(args []string) {
 
 	var remoteResp *protocol.TestStatusResponse
 	var remoteErr string
-	if !*localOnly {
+	localMode := isLocalTestPool(b.Pool)
+	if !*localOnly && !localMode {
 		key, err := resolveQueueKey(b.Pool, *keyHex)
 		if err != nil {
 			remoteErr = err.Error()
@@ -652,6 +637,12 @@ func cmdTestStatus(args []string) {
 		"pool":  b.Pool,
 		"dir":   b.Dir,
 		"local": locals,
+	}
+	if localMode {
+		out["mode"] = "local"
+	}
+	if ws, wsErr := readWatchState(testDir); wsErr == nil && isWatchStateFresh(ws, time.Now().UnixMilli()) {
+		out["watcher"] = ws
 	}
 	if remoteResp != nil {
 		out["remote"] = remoteResp
@@ -705,6 +696,21 @@ func cmdTestCancel(args []string) {
 	b, _, _, err := loadTestBinding(*bindingFile)
 	if err != nil {
 		fatal(err)
+	}
+	if isLocalTestPool(b.Pool) {
+		resp := protocol.TestCancelResponse{
+			OK:        false,
+			JobID:     jobID,
+			Node:      "local",
+			Cancelled: false,
+			Message:   "local pool runs scripts ephemerally; cancel is only supported for remote worker pools",
+		}
+		if *asJSON {
+			printJSON(resp)
+		} else {
+			fmt.Printf("node=%s job_id=%s cancelled=%v message=%s\n", resp.Node, resp.JobID, resp.Cancelled, resp.Message)
+		}
+		os.Exit(1)
 	}
 	key, err := resolveQueueKey(b.Pool, *keyHex)
 	if err != nil {
