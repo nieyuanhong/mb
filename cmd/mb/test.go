@@ -58,8 +58,10 @@ func testUsage() {
 Usage:
   mb test bind   -pool <queue> [-dir tests/rightnow] [-timeout 60] [-weight normal] [-no-ping]
                  Bind current project to a consumer pool (writes .mb-test-binding.json once)
-  mb test wait   [job_id|filename] [-timeout 60] [-weight normal] [-force] [-json]
-                 Idempotently reconcile tests/rightnow/ -> bound pool and write .reports/<job_id>.json
+  mb test watch  [-scan-ms 20] [-timeout 60] [-weight normal] [-idle 0]
+                 Watch tests/rightnow/ (default 20ms), maintain single _state.json heartbeat+active, auto-run new scripts
+  mb test wait   [-timeout 60] [-weight normal] [-force] [-json]
+                 Idempotently reconcile tests/rightnow/ -> bound pool and write .reports/<job_id>.json (never pass script filenames)
   mb test status [-job <id>] [-local-only] [-json]
                  Inspect local test scripts/reports plus live remote jobs on the bound pool
   mb test cancel <job_id> [-json]
@@ -83,6 +85,8 @@ func cmdTest(args []string) {
 	switch sub {
 	case "bind":
 		cmdTestBind(rest)
+	case "watch":
+		cmdTestWatch(rest)
 	case "wait", "sync", "run":
 		cmdTestWait(rest)
 	case "status":
@@ -405,6 +409,38 @@ func cmdTestWait(args []string) {
 	for i, s := range selected {
 		if *force || !s.HasReport {
 			pendingIdx = append(pendingIdx, i)
+		}
+	}
+
+	// If a live watcher is active (_state.json heartbeat fresh) and not -force,
+	// let the watcher finish in-flight jobs by long-polling .reports/<job_id>.json cleanly.
+	if len(pendingIdx) > 0 && !*force {
+		if ws, wsErr := readWatchState(testDir); wsErr == nil && isWatchStateFresh(ws, time.Now().UnixMilli()) {
+			waitDeadline := time.Now().Add(time.Duration(effTimeout+25) * time.Second)
+			for len(pendingIdx) > 0 && time.Now().Before(waitDeadline) {
+				var stillPending []int
+				for _, idx := range pendingIdx {
+					s := selected[idx]
+					if rawRep, rErr := os.ReadFile(s.ReportPath); rErr == nil {
+						var rep protocol.TestRunResponse
+						if json.Unmarshal(rawRep, &rep) == nil && rep.JobID == s.JobID && rep.SHA256 == s.SHA256 {
+							selected[idx].Report = &rep
+							selected[idx].HasReport = true
+							continue
+						}
+					}
+					stillPending = append(stillPending, idx)
+				}
+				pendingIdx = stillPending
+				if len(pendingIdx) == 0 {
+					break
+				}
+				// If watcher heartbeat went stale, fall back immediately to direct dispatch.
+				if curWS, curErr := readWatchState(testDir); curErr != nil || !isWatchStateFresh(curWS, time.Now().UnixMilli()) {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
 		}
 	}
 
