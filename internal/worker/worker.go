@@ -79,6 +79,7 @@ type Worker struct {
 	stagedPuts      map[string]*stagedPut
 	testMu          sync.Mutex
 	activeTests     map[string]context.CancelFunc
+	activeLogs      map[string]*cappedBuffer
 	recentTests     map[string]protocol.TestJobSummary
 }
 
@@ -175,6 +176,7 @@ func New(cfg Config) (*Worker, error) {
 		dispatch:        make(chan struct{}, dispatchCap),
 		resourceSampler: sampleSystemResources,
 		activeTests:     make(map[string]context.CancelFunc),
+		activeLogs:      make(map[string]*cappedBuffer),
 		recentTests:     make(map[string]protocol.TestJobSummary),
 	}, nil
 }

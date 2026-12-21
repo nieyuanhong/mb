@@ -164,7 +164,7 @@ git: C:\Program Files\Git\cmd\git.EXE
 ```
 
 - **本地通道（`-pool local`）**：任务启动立即写入 `MB_JOB_START`，标准输出/错误实时追加落盘（上限放宽至 **4 MiB**），大模型可用 `view_file(StartLine=N)` 按行号增量读取长任务进度，看到 `=== MB_JOB_END {...} ===` 即结束。
-- **远端通道（`pool:*` / 节点队列）**：派发时立即写入 `MB_JOB_START`，远端返回后原子写入原始输出与 `MB_JOB_END`（无需升级旧版 worker 即可统一格式；仍受远端 64 KiB 响应上限约束）。
+- **远端通道（`pool:*` / 节点队列）**：派发时立即写入 `MB_JOB_START`；对超过 `800ms` 的长任务，watcher 通过快车道 `test_status(include_log=true, log_offset=N)` 每 `1.2s` 增量拉取远端输出并实时追加到同一个 `.log`（远端 worker `v1.3.0+` 上限 **256 KiB**；旧版 `v1.2.0` worker 自动平滑退化为完结时一次性落盘），结束时原子写入完整输出与 `MB_JOB_END`。
 - **旧版兼容**：`mb test wait` / `status` / `watch` 优先识别已带 `MB_JOB_END` 的 `.log`，若不存在则自动回退读取旧版 `.reports/<job_id>.json`。如需 CLI 直接输出 JSON，仍可使用 `mb test wait -json`。
 
 > **幂等特性**：如果脚本内容没改，再次运行 `mb test wait` 会直接复用已有报告，不会重复执行；修改脚本内容后 `sha256` 变化，会自动生成新的 `job_id` 并重新执行。如需强制重跑同一份脚本，可加 `-force`。

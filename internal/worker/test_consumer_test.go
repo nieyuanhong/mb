@@ -218,3 +218,57 @@ func TestTieredConcurrencyAndResourceGuard(t *testing.T) {
 		t.Fatalf("unexpected ping telemetry: %+v", ping)
 	}
 }
+
+func TestConsumerIncrementalLogStatus(t *testing.T) {
+	w := newTestConsumerWorker(t, true, 4)
+
+	filename := "remote_stream.sh"
+	script := []byte("echo REMOTE_PART_1\nsleep 0.25\necho REMOTE_PART_2\n")
+	if runtime.GOOS == "windows" {
+		filename = "remote_stream.py"
+		script = []byte("import time\nprint('REMOTE_PART_1', flush=True)\ntime.sleep(0.25)\nprint('REMOTE_PART_2', flush=True)\n")
+	}
+	sum := sha256.Sum256(script)
+	reqRaw, _ := json.Marshal(protocol.TestRunRequest{
+		JobID:      "remote-stream-1",
+		Filename:   filename,
+		ContentB64: base64.StdEncoding.EncodeToString(script),
+		SHA256:     hex.EncodeToString(sum[:]),
+		Timeout:    15,
+	})
+
+	doneCh := make(chan protocol.TestRunResponse, 1)
+	go func() {
+		doneCh <- w.handleTestRun(context.Background(), reqRaw)
+	}()
+
+	var offset int
+	var collected strings.Builder
+	sawPart1 := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stReq, _ := json.Marshal(protocol.TestStatusRequest{
+			JobID:      "remote-stream-1",
+			IncludeLog: true,
+			LogOffset:  offset,
+		})
+		st := w.handleTestStatus(stReq)
+		if len(st.Jobs) == 1 && st.Jobs[0].LogChunk != "" {
+			collected.WriteString(st.Jobs[0].LogChunk)
+			offset = st.Jobs[0].LogOffset
+			if strings.Contains(collected.String(), "REMOTE_PART_1") && st.Jobs[0].Status == "running" {
+				sawPart1 = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !sawPart1 {
+		t.Fatalf("expected incremental REMOTE_PART_1 chunk while running, got %q", collected.String())
+	}
+
+	resp := <-doneCh
+	if !resp.OK || resp.Status != "ok" || !strings.Contains(resp.Output, "REMOTE_PART_2") {
+		t.Fatalf("unexpected final response: %+v", resp)
+	}
+}
