@@ -17,6 +17,7 @@ import (
 
 	"github.com/nieyuanhong/mb/internal/preset"
 	"github.com/nieyuanhong/mb/internal/protocol"
+	"github.com/nieyuanhong/mb/internal/version"
 )
 
 const (
@@ -43,6 +44,8 @@ type GlobalWatchedProject struct {
 // unifying daemon liveness, registered projects, and active in-flight jobs in one file.
 type GlobalWatchState struct {
 	PID             int                           `json:"pid"`
+	Version         string                        `json:"version,omitempty"`
+	ReportFormat    string                        `json:"report_format,omitempty"`
 	Mode            string                        `json:"mode"`
 	ScanMs          int                           `json:"scan_ms"`
 	HeartbeatUnixMs int64                         `json:"heartbeat_unix_ms"`
@@ -401,6 +404,8 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 	sort.Slice(projs, func(i, j int) bool { return projs[i].RootDir < projs[j].RootDir })
 	return GlobalWatchState{
 		PID:             os.Getpid(),
+		Version:         version.Version,
+		ReportFormat:    watchReportFormatNotice,
 		Mode:            "global",
 		ScanMs:          gw.scanMs,
 		HeartbeatUnixMs: time.Now().UnixMilli(),

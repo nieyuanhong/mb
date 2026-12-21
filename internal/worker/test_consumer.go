@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nieyuanhong/mb/internal/protocol"
@@ -23,7 +24,7 @@ import (
 
 const (
 	maxTestScriptBytes   = 256 * 1024
-	maxTestOutputBytes   = 64 * 1024
+	maxTestOutputBytes   = 256 * 1024
 	defaultTestTimeout   = 60
 	maxTestTimeout       = 120
 	maxRecentTestHistory = 64
@@ -139,13 +140,16 @@ func (w *Worker) handleTestRun(ctx context.Context, raw json.RawMessage) protoco
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	// Track active job for fast-lane status queries and real-time cancellation.
+	var outBuf cappedBuffer
+	outBuf.max = maxTestOutputBytes
+
+	// Track active job for fast-lane status queries, incremental log tailing, and real-time cancellation.
 	cancelledByUser := false
 	cancelWrapper := func() {
 		cancelledByUser = true
 		cancel()
 	}
-	w.recordTestStart(req.JobID, req.Filename, actualSHA, start.Unix(), cancelWrapper)
+	w.recordTestStart(req.JobID, req.Filename, actualSHA, start.Unix(), cancelWrapper, &outBuf)
 
 	cmd, err := buildTestCmd(runCtx, ext, scriptPath, req.Args)
 	if err != nil {
@@ -162,8 +166,6 @@ func (w *Worker) handleTestRun(ctx context.Context, raw json.RawMessage) protoco
 			cmd.Dir = w.cfg.DefaultCwd
 		}
 	}
-	var outBuf cappedBuffer
-	outBuf.max = maxTestOutputBytes
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
 	configureCmd(cmd)
@@ -209,8 +211,8 @@ func (w *Worker) handleTestRun(ctx context.Context, raw json.RawMessage) protoco
 		SHA256:     actualSHA,
 		Status:     status,
 		ExitCode:   exitCode,
-		Output:     outBuf.buf.String(),
-		Truncated:  outBuf.truncated,
+		Output:     outBuf.String(),
+		Truncated:  outBuf.Truncated(),
 		Error:      errMsg,
 		DurationMs: durMs,
 		StartedAt:  start.Unix(),
@@ -248,16 +250,22 @@ func buildTestCmd(ctx context.Context, ext, scriptPath string, args []string) (*
 	}
 }
 
-func (w *Worker) recordTestStart(jobID, filename, sha string, startedAt int64, cancel func()) {
+func (w *Worker) recordTestStart(jobID, filename, sha string, startedAt int64, cancel func(), outBuf *cappedBuffer) {
 	w.testMu.Lock()
 	defer w.testMu.Unlock()
 	if w.activeTests == nil {
 		w.activeTests = make(map[string]context.CancelFunc)
 	}
+	if w.activeLogs == nil {
+		w.activeLogs = make(map[string]*cappedBuffer)
+	}
 	if w.recentTests == nil {
 		w.recentTests = make(map[string]protocol.TestJobSummary)
 	}
 	w.activeTests[jobID] = cancel
+	if outBuf != nil {
+		w.activeLogs[jobID] = outBuf
+	}
 	w.recentTests[jobID] = protocol.TestJobSummary{
 		JobID:     jobID,
 		Filename:  filename,
@@ -271,6 +279,7 @@ func (w *Worker) recordTestFinish(jobID, status string, exitCode int, finishedAt
 	w.testMu.Lock()
 	defer w.testMu.Unlock()
 	delete(w.activeTests, jobID)
+	delete(w.activeLogs, jobID)
 	if w.recentTests == nil {
 		w.recentTests = make(map[string]protocol.TestJobSummary)
 	}
@@ -317,6 +326,14 @@ func (w *Worker) handleTestStatus(raw json.RawMessage) protocol.TestStatusRespon
 	var jobs []protocol.TestJobSummary
 	if req.JobID != "" {
 		if j, ok := w.recentTests[req.JobID]; ok {
+			if req.IncludeLog {
+				if buf := w.activeLogs[req.JobID]; buf != nil {
+					chunk, nextOff, total := buf.ReadFrom(req.LogOffset, 32*1024)
+					j.LogChunk = chunk
+					j.LogOffset = nextOff
+					j.LogTotal = total
+				}
+			}
 			jobs = append(jobs, j)
 		}
 	} else {
@@ -374,6 +391,7 @@ func (w *Worker) handleTestCancel(raw json.RawMessage) protocol.TestCancelRespon
 }
 
 type cappedBuffer struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	max       int
 	truncated bool
@@ -381,6 +399,8 @@ type cappedBuffer struct {
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
 	origLen := len(p)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.max <= 0 {
 		return c.buf.Write(p)
 	}
@@ -396,4 +416,34 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	}
 	_, _ = c.buf.Write(p)
 	return origLen, nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func (c *cappedBuffer) Truncated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.truncated
+}
+
+func (c *cappedBuffer) ReadFrom(offset, maxBytes int) (string, int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	data := c.buf.Bytes()
+	total := len(data)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return "", total, total
+	}
+	end := total
+	if maxBytes > 0 && end-offset > maxBytes {
+		end = offset + maxBytes
+	}
+	return string(data[offset:end]), end, total
 }

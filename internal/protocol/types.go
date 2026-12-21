@@ -243,7 +243,9 @@ type TestRunResponse struct {
 
 // TestStatusRequest is the body for Kind == "test_status" (fast-lane control query).
 type TestStatusRequest struct {
-	JobID string `json:"job_id,omitempty"` // optional filter; empty returns active + recent jobs
+	JobID      string `json:"job_id,omitempty"` // optional filter; empty returns active + recent jobs
+	IncludeLog bool   `json:"include_log,omitempty"`
+	LogOffset  int    `json:"log_offset,omitempty"`
 }
 
 // TestJobSummary describes an active or recently completed test consumer job on a worker.
@@ -257,6 +259,9 @@ type TestJobSummary struct {
 	FinishedAt int64  `json:"finished_at,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 	Error      string `json:"error,omitempty"`
+	LogChunk   string `json:"log_chunk,omitempty"`
+	LogOffset  int    `json:"log_offset,omitempty"`
+	LogTotal   int    `json:"log_total,omitempty"`
 }
 
 // TestStatusResponse is the body for Kind == "reply" to a test_status request.

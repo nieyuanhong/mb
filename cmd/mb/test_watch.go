@@ -20,10 +20,12 @@ import (
 
 	"github.com/nieyuanhong/mb/internal/client"
 	"github.com/nieyuanhong/mb/internal/protocol"
+	"github.com/nieyuanhong/mb/internal/version"
 )
 
 const (
 	watchStateFilename      = "_state.json"
+	watchReportFormatNotice = ".reports/<job_id>.log (MB_JOB_START..MB_JOB_END; incremental view_file(StartLine=...); legacy .json compat)"
 	defaultWatchScanMs      = 20
 	minWatchScanMs          = 10
 	maxWatchScanMs          = 2000
@@ -45,6 +47,8 @@ type TestWatchActiveJob struct {
 // unifying watcher liveness (heartbeat) and in-flight jobs into a single file.
 type TestWatchState struct {
 	PID             int                           `json:"pid"`
+	Version         string                        `json:"version,omitempty"`
+	ReportFormat    string                        `json:"report_format,omitempty"`
 	Pool            string                        `json:"pool"`
 	Dir             string                        `json:"dir"`
 	ScanMs          int                           `json:"scan_ms"`
@@ -148,6 +152,8 @@ func (tw *testWatcher) snapshotState() TestWatchState {
 	}
 	return TestWatchState{
 		PID:             os.Getpid(),
+		Version:         version.Version,
+		ReportFormat:    watchReportFormatNotice,
 		Pool:            tw.pool,
 		Dir:             tw.relDir,
 		ScanMs:          tw.scanMs,
@@ -542,7 +548,61 @@ func makeRelayTestDispatch(sc *client.SmartClient, key []byte, pool string, time
 		callCtx, cancel := context.WithTimeout(ctx, waitDur+10*time.Second)
 		defer cancel()
 
+		// Background fast-lane incremental log tailer for remote jobs (>800ms):
+		// polls test_status(include_log=true, log_offset=N) every 1.2s and appends chunks to logPath.
+		// Old v1.2.0 workers ignore include_log and return empty chunks harmlessly.
+		tailCtx, tailCancel := context.WithCancel(callCtx)
+		tailDone := make(chan struct{})
+		go func() {
+			defer close(tailDone)
+			if logPath == "" {
+				return
+			}
+			select {
+			case <-tailCtx.Done():
+				return
+			case <-time.After(800 * time.Millisecond):
+			}
+			offset := 0
+			ticker := time.NewTicker(1200 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				pollCtx, pollCancel := context.WithTimeout(tailCtx, 5*time.Second)
+				rep, _, pErr := sc.RoundTrip(pollCtx, key, pool, defaultSenderID(), "test_status", protocol.TestStatusRequest{
+					JobID:      req.JobID,
+					IncludeLog: true,
+					LogOffset:  offset,
+				}, 10, 4*time.Second)
+				pollCancel()
+				if pErr == nil && rep != nil {
+					var st protocol.TestStatusResponse
+					if json.Unmarshal(rep.Body, &st) == nil {
+						for _, j := range st.Jobs {
+							if j.JobID == req.JobID && j.LogChunk != "" {
+								if f, fErr := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0644); fErr == nil {
+									_, _ = f.WriteString(j.LogChunk)
+									_ = f.Close()
+								}
+								if j.LogOffset > offset {
+									offset = j.LogOffset
+								} else {
+									offset += len(j.LogChunk)
+								}
+							}
+						}
+					}
+				}
+				select {
+				case <-tailCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+
 		reply, _, err := sc.RoundTrip(callCtx, key, pool, defaultSenderID(), "test_run", req, timeoutSec+30, waitDur)
+		tailCancel()
+		<-tailDone
 		if err != nil {
 			return protocol.TestRunResponse{
 				OK:       false,
