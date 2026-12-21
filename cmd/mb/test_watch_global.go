@@ -471,14 +471,10 @@ func (gw *globalTestWatcher) scanProject(ctx context.Context, rt *watchedProject
 		sum := sha256.Sum256(content)
 		shaHex := hex.EncodeToString(sum[:])
 		jobID := computeTestJobID(name, shaHex)
-		reportPath := filepath.Join(reportsDir, jobID+".json")
-
-		if rawRep, err := os.ReadFile(reportPath); err == nil {
-			var rep protocol.TestRunResponse
-			if json.Unmarshal(rawRep, &rep) == nil && rep.JobID == jobID && rep.SHA256 == shaHex {
-				continue
-			}
+		if _, _, ok := readCompletedReport(reportsDir, jobID, shaHex); ok {
+			continue
 		}
+		reportPath := filepath.Join(reportsDir, jobID+".log")
 
 		activeKey := filepath.Base(rt.rootDir) + "/" + jobID
 		gw.mu.Lock()
@@ -533,7 +529,7 @@ func (gw *globalTestWatcher) runProjectJob(ctx context.Context, rt *watchedProje
 		Timeout:    rt.effTimeout,
 		Weight:     rt.effWeight,
 	}
-	resp := rt.dispatchFn(ctx, req)
+	resp := rt.dispatchFn(ctx, req, reportPath)
 	if resp.JobID == "" {
 		resp.JobID = jobID
 	}
@@ -550,12 +546,14 @@ func (gw *globalTestWatcher) runProjectJob(ctx context.Context, rt *watchedProje
 		rr.count++
 		rr.nextTry = time.Now().Add(transientRetryCooldown)
 		rt.retries[jobID] = rr
-		if rr.count >= maxTransientRetries {
-			_ = writeReportAtomic(reportPath, resp)
+		if rr.count >= maxTransientRetries && !hasCompletedLogFile(reportPath, jobID, shaHex) {
+			_ = writeLogReportAtomic(reportPath, rt.binding.Pool, resp)
 		}
 	} else {
 		delete(rt.retries, jobID)
-		_ = writeReportAtomic(reportPath, resp)
+		if !hasCompletedLogFile(reportPath, jobID, shaHex) {
+			_ = writeLogReportAtomic(reportPath, rt.binding.Pool, resp)
+		}
 		rt.completed[jobID] = true
 	}
 	delete(gw.active, activeKey)

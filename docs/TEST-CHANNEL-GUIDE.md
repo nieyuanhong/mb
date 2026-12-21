@@ -10,7 +10,7 @@ flowchart LR
     W["1. 写临时脚本<br/>tests/rightnow/*.ps1|.py|.sh"]
     D["2. mb test watch -daemon<br/>(10-20ms 扫描, 15m 空闲退出)<br/>或无参 mb test wait"]
     S["单文件状态机<br/>.reports/_state.json<br/>(心跳 + 活跃任务表)"]
-    R["5. 原子落盘报告<br/>.reports/&lt;job_id&gt;.json<br/>(长轮询/直接读取)"]
+    R["5. 单文件日志报告<br/>.reports/&lt;job_id&gt;.log<br/>(本地实时流式/远端统一格式，兼容旧 .json)"]
     W --> D
     D <--> S
     D --> R
@@ -47,7 +47,7 @@ flowchart LR
    - 适合长时、低频、不需要立即反馈的任务，或作为 `mb` 通道不可达时的兜底链路（例如通过 GitHub Actions / Issue 队列或 `MB_GH_REPO` Tier-3 兜底）。
    - 正常开发调试优先走 `mb` 即时通道；跨分钟级批处理、定时回归或极端断网场景再切到 GitHub 低频通道。
 3. **生产者–消费者彻底解耦**
-   - **大模型（生产者）**：只负责在项目本地目录 `tests/rightnow/` 下写临时测试脚本（`.py` / `.ps1` / `.cmd` / `.sh`），然后执行 `mb test wait`（或 `mb test status` / `mb test cancel <job_id>`）并读取 `tests/rightnow/.reports/<job_id>.json`。大模型**不指定目标设备、不主动向特定机器发送脚本路径**。
+   - **大模型（生产者）**：只负责在项目本地目录 `tests/rightnow/` 下写临时测试脚本（`.py` / `.ps1` / `.cmd` / `.sh`），然后执行 `mb test wait`（或 `mb test status` / `mb test cancel <job_id>`）并直接用 `view_file` 读取 `tests/rightnow/.reports/<job_id>.log`（同时向后兼容旧版 `.json` 报告）。大模型**不指定目标设备、不主动向特定机器发送脚本路径**。
    - **项目绑定文件（`.mb-test-binding.json`）**：在首次会话时一次性把当前项目绑定到某个消费池（如 `pool:windows-sandbox`）。如果中途绑定文件丢失，大模型直接询问用户并重新执行 `mb test bind`。
    - **执行节点（消费者）**：只要节点显式开启 `"enable_test_consumer": true`，收到加密包后机械化校验 `sha256`、扩展名白名单与大小上限（256 KiB），写入临时目录执行，结束后自动清理临时目录并回传结构化 JSON 报告。后续将执行节点迁移到容器或虚拟机即可获得更强隔离，上层流程零改动。
 
@@ -136,7 +136,7 @@ print("python:", sys.version.split()[0])
 print("git:", shutil.which("git"))
 EOF
 
-# 方式 A：单次幂等同步并等待结果（永远不要传脚本文件名参数，自动按 sha256 对账并写入 .reports/<job_id>.json）
+# 方式 A：单次幂等同步并等待结果（永远不要传脚本文件名参数，自动按 sha256 对账并写入 .reports/<job_id>.log）
 mb test wait -weight light
 
 # 方式 B：高频连续调试时，后台拉起 10–20ms 监听（自动维护单个 _state.json 心跳+活跃表，写脚本即自动跑完落盘报告）
@@ -150,16 +150,22 @@ mb test watch -daemon -scan-ms 10 -weight light
 os: Windows-10-10.0.22631-SP0
 python: 3.12.4
 git: C:\Program Files\Git\cmd\git.EXE
-report: tests/rightnow/.reports/check_toolchain-3f8a91c2.json
+report: tests/rightnow/.reports/check_toolchain-3f8a91c2.log
 ```
 
-如果需要结构化 JSON 直接给程序/模型解析：
+单文件增量日志 `.reports/<job_id>.log` 格式（本地与远端统一，免 JSON 转义，支持 `view_file(StartLine=...)` 增量追读；同时兼容读取旧版 `.json`）：
 
-```bash
-mb test wait -json
-# 或者直接读取持久化的报告文件
-cat tests/rightnow/.reports/check_toolchain-3f8a91c2.json
+```text
+=== MB_JOB_START {"job_id":"check_toolchain-3f8a91c2","filename":"check_toolchain.py","sha256":"...","pool":"pool:windows-sandbox","started_at":1797816000} ===
+os: Windows-10-10.0.22631-SP0
+python: 3.12.4
+git: C:\Program Files\Git\cmd\git.EXE
+=== MB_JOB_END {"ok":true,"job_id":"check_toolchain-3f8a91c2","node":"home-runner","filename":"check_toolchain.py","sha256":"...","status":"ok","exit_code":0,"duration_ms":142,"started_at":1797816000,"finished_at":1797816000} ===
 ```
+
+- **本地通道（`-pool local`）**：任务启动立即写入 `MB_JOB_START`，标准输出/错误实时追加落盘（上限放宽至 **4 MiB**），大模型可用 `view_file(StartLine=N)` 按行号增量读取长任务进度，看到 `=== MB_JOB_END {...} ===` 即结束。
+- **远端通道（`pool:*` / 节点队列）**：派发时立即写入 `MB_JOB_START`，远端返回后原子写入原始输出与 `MB_JOB_END`（无需升级旧版 worker 即可统一格式；仍受远端 64 KiB 响应上限约束）。
+- **旧版兼容**：`mb test wait` / `status` / `watch` 优先识别已带 `MB_JOB_END` 的 `.log`，若不存在则自动回退读取旧版 `.reports/<job_id>.json`。如需 CLI 直接输出 JSON，仍可使用 `mb test wait -json`。
 
 > **幂等特性**：如果脚本内容没改，再次运行 `mb test wait` 会直接复用已有报告，不会重复执行；修改脚本内容后 `sha256` 变化，会自动生成新的 `job_id` 并重新执行。如需强制重跑同一份脚本，可加 `-force`。
 
@@ -170,14 +176,14 @@ cat tests/rightnow/.reports/check_toolchain-3f8a91c2.json
 - **全局单文件状态机**：原子维护 `~/.config/mb/watch-state.json`（含 `pid`、`heartbeat_unix_ms`、`projects` 监听列表、`active` 活跃任务表），一眼可核对当前监听的全部目录。
 - **单文件探活 + 活跃态**：原子维护 `tests/rightnow/.reports/_state.json`（含 `pid`、`heartbeat_unix_ms`、`active` 活跃任务表），不再分散多个 `.heartbeat`/`.running` 零碎文件。
 - **自动防重与休眠恢复**：重复启动时若检测到 `_state.json` 心跳新鲜（`< 5s`）会自动和平退出（`already_running: true`）；若沙箱休眠导致心跳过期，下次启动自动接管，无需手动清锁。
-- **原子报告长轮询**：最终报告 `.reports/<job_id>.json` 通过临时文件 + `os.Rename` 原子落盘，大模型可直接对报告文件做长轮询（同时检查 `_state.json` 心跳是否新鲜），看到文件即代表完整输出完毕。
+- **单文件增量日志与终态哨兵**：报告统一写入 `.reports/<job_id>.log`（以 `=== MB_JOB_START {...} ===` 开头、`=== MB_JOB_END {...} ===` 结尾，向后兼容读取旧版 `.json`）。本地池支持运行中实时追加，大模型可直接用 `view_file(StartLine=...)` 增量追读；看到 `MB_JOB_END` 即表示完整输出完毕。
 - **边界防护**：内置 1 拍（10–20ms）写入稳定性检查避免抓取半截脚本；内存 `completed` 去重避免重复派发；遇到 `busy` 或瞬时网络错按 5 秒退避最多重试 3 次，不会每 10ms 打爆远端。
 - **重要纪律**：调用 `mb test wait` 时**永远不要在命令行传 `.ps1`/`.py`/`.sh` 脚本文件名**，一律跑无参 `mb test wait`（或 `mb test wait -weight light`）。
 
 ### 备用：本地沙箱通道（`-pool local`，临时备用）
 
 - 沙箱内日常脚本**默认走直接模式**（直接执行 `python3` / `bash` / `go test` / `cargo test`，零弹窗、零额外开销）。
-- 如需在本机复用 `.reports/<job_id>.json` 结构化报告或后台热监听，可临时绑定本地备用通道：`mb test bind -pool local -dir tests/local`，随后 `mb test wait` / `mb test watch -daemon` 会在本机临时目录直接执行并输出同格式报告（`node: "local"`）。
+- 如需在本机复用 `.reports/<job_id>.log` 实时流式报告（4 MiB 上限）或后台热监听，可临时绑定本地备用通道：`mb test bind -pool local -dir tests/local`，随后 `mb test wait` / `mb test watch -daemon` 会在本机临时目录直接执行并实时追加输出同格式日志（`node: "local"`）。
 
 ### 案例 3：中途丢失绑定时的处理
 
