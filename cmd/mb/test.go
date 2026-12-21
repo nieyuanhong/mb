@@ -49,6 +49,7 @@ type localTestScript struct {
 	Content    []byte
 	ReportPath string
 	HasReport  bool
+	Running    bool
 	Report     *protocol.TestRunResponse
 }
 
@@ -61,7 +62,7 @@ Usage:
   mb test watch  [-daemon] [-single] [-scan-ms 20] [-timeout 60] [-weight normal] [-idle 15m]
                  Global single-daemon watcher for all bound projects (auto-registered via bind), or -single for current project only
   mb test wait   [-timeout 60] [-weight normal] [-force] [-json]
-                 Idempotently reconcile tests/rightnow/ -> bound pool and write .reports/<job_id>.json (never pass script filenames)
+                 Idempotently reconcile tests/rightnow/ -> bound pool and write .reports/<job_id>.log (never pass script filenames)
   mb test status [-job <id>] [-local-only] [-json]
                  Inspect local test scripts/reports plus live remote jobs on the bound pool
   mb test cancel <job_id> [-json]
@@ -71,7 +72,7 @@ Workflow:
   1. Bind once per project:    mb test bind -pool pool:windows-sandbox
   2. Drop test script(s):      write tests/rightnow/check_foo.py (or .ps1 / .cmd / .sh)
   3. Wait for report(s):       mb test wait
-  4. Read structured report:   cat tests/rightnow/.reports/<job_id>.json
+  4. Read incremental report:  cat tests/rightnow/.reports/<job_id>.log (legacy .json also supported)
 `)
 }
 
@@ -218,7 +219,7 @@ func scanLocalTestScripts(testDir string) ([]localTestScript, error) {
 		sum := sha256.Sum256(content)
 		shaHex := hex.EncodeToString(sum[:])
 		jobID := computeTestJobID(name, shaHex)
-		reportPath := filepath.Join(reportsDir, jobID+".json")
+		repPath, rep, hasRep := readCompletedReport(reportsDir, jobID, shaHex)
 
 		item := localTestScript{
 			JobID:      jobID,
@@ -226,14 +227,12 @@ func scanLocalTestScripts(testDir string) ([]localTestScript, error) {
 			Path:       fullPath,
 			SHA256:     shaHex,
 			Content:    content,
-			ReportPath: reportPath,
+			ReportPath: repPath,
+			HasReport:  hasRep,
+			Report:     rep,
 		}
-		if rawRep, err := os.ReadFile(reportPath); err == nil {
-			var rep protocol.TestRunResponse
-			if json.Unmarshal(rawRep, &rep) == nil && rep.JobID == jobID && rep.SHA256 == shaHex {
-				item.HasReport = true
-				item.Report = &rep
-			}
+		if !hasRep && hasInProgressLog(reportsDir, jobID) {
+			item.Running = true
 		}
 		scripts = append(scripts, item)
 	}
@@ -420,8 +419,10 @@ func cmdTestWait(args []string) {
 		}
 	}
 
+	reportsDir := filepath.Join(testDir, testReportsSubdir)
+
 	// If a live watcher is active (_state.json heartbeat fresh) and not -force,
-	// let the watcher finish in-flight jobs by long-polling .reports/<job_id>.json cleanly.
+	// let the watcher finish in-flight jobs by waiting for .reports/<job_id>.log (or legacy .json).
 	if len(pendingIdx) > 0 && !*force {
 		cfgDir, _ := resolveWatchConfigDir()
 		if isAnyWatcherFreshForDir(cfgDir, testDir, time.Now().UnixMilli()) {
@@ -430,13 +431,11 @@ func cmdTestWait(args []string) {
 				var stillPending []int
 				for _, idx := range pendingIdx {
 					s := selected[idx]
-					if rawRep, rErr := os.ReadFile(s.ReportPath); rErr == nil {
-						var rep protocol.TestRunResponse
-						if json.Unmarshal(rawRep, &rep) == nil && rep.JobID == s.JobID && rep.SHA256 == s.SHA256 {
-							selected[idx].Report = &rep
-							selected[idx].HasReport = true
-							continue
-						}
+					if repPath, rep, ok := readCompletedReport(reportsDir, s.JobID, s.SHA256); ok {
+						selected[idx].ReportPath = repPath
+						selected[idx].Report = rep
+						selected[idx].HasReport = true
+						continue
 					}
 					stillPending = append(stillPending, idx)
 				}
@@ -456,8 +455,8 @@ func cmdTestWait(args []string) {
 	if len(pendingIdx) > 0 {
 		var dispatchFn testDispatchFunc
 		if isLocalTestPool(b.Pool) {
-			dispatchFn = func(ctx context.Context, req protocol.TestRunRequest) protocol.TestRunResponse {
-				return runLocalTestScript(ctx, rootDir, req)
+			dispatchFn = func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+				return runLocalTestScriptStream(ctx, rootDir, req, logPath)
 			}
 		} else {
 			key, err := resolveQueueKey(b.Pool, *keyHex)
@@ -487,7 +486,8 @@ func cmdTestWait(args []string) {
 					Timeout:    effTimeout,
 					Weight:     effWeight,
 				}
-				resp := dispatchFn(context.Background(), req)
+				logPath := filepath.Join(reportsDir, s.JobID+".log")
+				resp := dispatchFn(context.Background(), req, logPath)
 				if resp.JobID == "" {
 					resp.JobID = s.JobID
 				}
@@ -498,10 +498,11 @@ func cmdTestWait(args []string) {
 					resp.Filename = s.Filename
 				}
 				// Persist report for terminal outcomes (skip caching transient busy/transport errors so retry works).
-				if resp.Status != "busy" && resp.Status != "error" {
-					_ = writeReportAtomic(s.ReportPath, resp)
+				if resp.Status != "busy" && resp.Status != "error" && !hasCompletedLogFile(logPath, s.JobID, s.SHA256) {
+					_ = writeLogReportAtomic(logPath, b.Pool, resp)
 				}
 				mu.Lock()
+				selected[i].ReportPath = logPath
 				selected[i].Report = &resp
 				selected[i].HasReport = true
 				mu.Unlock()
@@ -610,6 +611,13 @@ func cmdTestStatus(args []string) {
 				relRep = s.ReportPath
 			}
 			row.Report = filepath.ToSlash(relRep)
+		} else if s.Running {
+			row.State = "running"
+			relRep, err := filepath.Rel(rootDir, s.ReportPath)
+			if err != nil {
+				relRep = s.ReportPath
+			}
+			row.Report = filepath.ToSlash(relRep)
 		}
 		locals = append(locals, row)
 	}
@@ -675,6 +683,8 @@ func cmdTestStatus(args []string) {
 		for _, r := range locals {
 			if r.State == "pending" {
 				fmt.Printf("  - %-36s %-24s [pending]  (run: mb test wait %s)\n", r.JobID, r.Filename, r.JobID)
+			} else if r.State == "running" {
+				fmt.Printf("  - %-36s %-24s [running]  %s\n", r.JobID, r.Filename, r.Report)
 			} else {
 				fmt.Printf("  - %-36s %-24s [%s exit=%d node=%s %dms] %s\n", r.JobID, r.Filename, r.State, r.ExitCode, r.Node, r.DurationMs, r.Report)
 			}

@@ -116,7 +116,7 @@ type retryRecord struct {
 	nextTry  time.Time
 }
 
-type testDispatchFunc func(ctx context.Context, req protocol.TestRunRequest) protocol.TestRunResponse
+type testDispatchFunc func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse
 
 type testWatcher struct {
 	pool        string
@@ -206,15 +206,11 @@ func (tw *testWatcher) scanOnce(ctx context.Context) {
 		sum := sha256.Sum256(content)
 		shaHex := hex.EncodeToString(sum[:])
 		jobID := computeTestJobID(name, shaHex)
-		reportPath := filepath.Join(reportsDir, jobID+".json")
-
-		// Already has a matching final report?
-		if rawRep, err := os.ReadFile(reportPath); err == nil {
-			var rep protocol.TestRunResponse
-			if json.Unmarshal(rawRep, &rep) == nil && rep.JobID == jobID && rep.SHA256 == shaHex {
-				continue
-			}
+		// Already has a matching completed report (.log or legacy .json)?
+		if _, _, ok := readCompletedReport(reportsDir, jobID, shaHex); ok {
+			continue
 		}
+		reportPath := filepath.Join(reportsDir, jobID+".log")
 
 		tw.mu.Lock()
 		if _, running := tw.active[jobID]; running || tw.completed[jobID] {
@@ -269,7 +265,7 @@ func (tw *testWatcher) runJob(ctx context.Context, jobID, filename, shaHex strin
 		Timeout:    tw.timeoutSec,
 		Weight:     tw.weight,
 	}
-	resp := tw.dispatchFn(ctx, req)
+	resp := tw.dispatchFn(ctx, req, reportPath)
 	if resp.JobID == "" {
 		resp.JobID = jobID
 	}
@@ -286,13 +282,15 @@ func (tw *testWatcher) runJob(ctx context.Context, jobID, filename, shaHex strin
 		rr.count++
 		rr.nextTry = time.Now().Add(transientRetryCooldown)
 		tw.retries[jobID] = rr
-		if rr.count >= maxTransientRetries {
+		if rr.count >= maxTransientRetries && !hasCompletedLogFile(reportPath, jobID, shaHex) {
 			// Persist final error report after max retries so waiters unblock with the real error.
-			_ = writeReportAtomic(reportPath, resp)
+			_ = writeLogReportAtomic(reportPath, tw.pool, resp)
 		}
 	} else {
 		delete(tw.retries, jobID)
-		_ = writeReportAtomic(reportPath, resp)
+		if !hasCompletedLogFile(reportPath, jobID, shaHex) {
+			_ = writeLogReportAtomic(reportPath, tw.pool, resp)
+		}
 		if tw.completed == nil {
 			tw.completed = make(map[string]bool)
 		}
@@ -500,8 +498,8 @@ func cmdTestWatch(args []string) {
 
 	var dispatchFn testDispatchFunc
 	if isLocalTestPool(b.Pool) {
-		dispatchFn = func(ctx context.Context, req protocol.TestRunRequest) protocol.TestRunResponse {
-			return runLocalTestScript(ctx, rootDir, req)
+		dispatchFn = func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+			return runLocalTestScriptStream(ctx, rootDir, req, logPath)
 		}
 	} else {
 		key, err := resolveQueueKey(b.Pool, *keyHex)
@@ -538,7 +536,8 @@ func cmdTestWatch(args []string) {
 }
 
 func makeRelayTestDispatch(sc *client.SmartClient, key []byte, pool string, timeoutSec int) testDispatchFunc {
-	return func(ctx context.Context, req protocol.TestRunRequest) protocol.TestRunResponse {
+	return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+		_ = writeLogStartHeader(logPath, req.JobID, req.Filename, req.SHA256, pool, time.Now().Unix())
 		waitDur := time.Duration(timeoutSec+25) * time.Second
 		callCtx, cancel := context.WithTimeout(ctx, waitDur+10*time.Second)
 		defer cancel()
@@ -693,8 +692,8 @@ func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle
 		sem:             make(chan struct{}, maxGlobalWatchParallel),
 		dispatchFactory: func(rootDir string, b TestBinding, effTimeout int) (testDispatchFunc, error) {
 			if isLocalTestPool(b.Pool) {
-				return func(ctx context.Context, req protocol.TestRunRequest) protocol.TestRunResponse {
-					return runLocalTestScript(ctx, rootDir, req)
+				return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+					return runLocalTestScriptStream(ctx, rootDir, req, logPath)
 				}, nil
 			}
 			key, err := resolveQueueKey(b.Pool, keyHex)

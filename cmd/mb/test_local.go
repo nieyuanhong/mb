@@ -14,35 +14,51 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nieyuanhong/mb/internal/protocol"
 )
 
-const localTestMaxOutputBytes = 64 * 1024
+const localTestMaxOutputBytes = 4 * 1024 * 1024 // 4 MiB generous cap for local incremental logs
 
-type localCappedBuf struct {
+type localStreamWriter struct {
+	mu        sync.Mutex
+	file      *os.File
 	buf       bytes.Buffer
 	max       int
+	written   int
 	truncated bool
+	lastByte  byte
 }
 
-func (c *localCappedBuf) Write(p []byte) (int, error) {
+func (w *localStreamWriter) Write(p []byte) (int, error) {
 	origLen := len(p)
-	if c.max <= 0 {
-		return c.buf.Write(p)
+	if origLen == 0 {
+		return 0, nil
 	}
-	rem := c.max - c.buf.Len()
-	if rem <= 0 {
-		c.truncated = true
-		return origLen, nil
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.max > 0 {
+		rem := w.max - w.written
+		if rem <= 0 {
+			w.truncated = true
+			return origLen, nil
+		}
+		if len(p) > rem {
+			p = p[:rem]
+			w.truncated = true
+		}
 	}
-	if len(p) > rem {
-		_, _ = c.buf.Write(p[:rem])
-		c.truncated = true
-		return origLen, nil
+	if len(p) > 0 {
+		if w.file != nil {
+			_, _ = w.file.Write(p)
+		}
+		_, _ = w.buf.Write(p)
+		w.written += len(p)
+		w.lastByte = p[len(p)-1]
 	}
-	_, _ = c.buf.Write(p)
 	return origLen, nil
 }
 
@@ -52,32 +68,74 @@ func isLocalTestPool(pool string) bool {
 	return p == "local" || p == "pool:local"
 }
 
-// runLocalTestScript executes a test script locally inside an ephemeral temp directory
-// and returns the exact same TestRunResponse format as remote workers.
+// runLocalTestScript executes a test script locally without streaming to a file.
 func runLocalTestScript(ctx context.Context, cwd string, req protocol.TestRunRequest) protocol.TestRunResponse {
+	return runLocalTestScriptStream(ctx, cwd, req, "")
+}
+
+// runLocalTestScriptStream executes a test script locally inside an ephemeral temp directory.
+// When logPath is non-empty, it writes MB_JOB_START immediately, streams stdout/stderr live
+// to logPath as bytes arrive (enabling incremental view_file tailing), and appends MB_JOB_END on exit.
+func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
 	start := time.Now()
+
+	var logFile *os.File
+	openLog := func(shaHex string) {
+		if logPath == "" {
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
+			return
+		}
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if err != nil {
+			return
+		}
+		logFile = f
+		_, _ = logFile.WriteString(formatLogStartLine(req.JobID, req.Filename, shaHex, "local", start.Unix()))
+	}
+	finishLog := func(resp protocol.TestRunResponse, needNewline bool) protocol.TestRunResponse {
+		if logFile != nil {
+			if needNewline {
+				_, _ = logFile.WriteString("\n")
+			}
+			_, _ = logFile.WriteString(formatLogEndLine(resp))
+			_ = logFile.Close()
+			logFile = nil
+		}
+		return resp
+	}
+
 	ext := strings.ToLower(filepath.Ext(req.Filename))
 	if !slices.Contains(supportedTestExts, ext) {
-		return protocol.TestRunResponse{
+		openLog(req.SHA256)
+		return finishLog(protocol.TestRunResponse{
 			OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: req.SHA256,
 			Status: "rejected", ExitCode: 400, Error: fmt.Sprintf("unsupported script extension %q", ext),
-		}
+			StartedAt: start.Unix(), FinishedAt: time.Now().Unix(),
+		}, false)
 	}
 	content, err := base64.StdEncoding.DecodeString(req.ContentB64)
 	if err != nil {
-		return protocol.TestRunResponse{
-			OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename,
+		openLog(req.SHA256)
+		return finishLog(protocol.TestRunResponse{
+			OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: req.SHA256,
 			Status: "rejected", ExitCode: 400, Error: "invalid content_b64: " + err.Error(),
-		}
+			StartedAt: start.Unix(), FinishedAt: time.Now().Unix(),
+		}, false)
 	}
 	sum := sha256.Sum256(content)
 	actualSHA := hex.EncodeToString(sum[:])
 	if req.SHA256 != "" && actualSHA != strings.ToLower(req.SHA256) {
-		return protocol.TestRunResponse{
+		openLog(actualSHA)
+		return finishLog(protocol.TestRunResponse{
 			OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: actualSHA,
 			Status: "rejected", ExitCode: 400, Error: "sha256 mismatch",
-		}
+			StartedAt: start.Unix(), FinishedAt: time.Now().Unix(),
+		}, false)
 	}
+
+	openLog(actualSHA)
 
 	timeoutSec := req.Timeout
 	if timeoutSec <= 0 {
@@ -89,10 +147,11 @@ func runLocalTestScript(ctx context.Context, cwd string, req protocol.TestRunReq
 
 	tmpDir, err := os.MkdirTemp("", "mb-local-test-"+req.JobID+"-*")
 	if err != nil {
-		return protocol.TestRunResponse{
+		return finishLog(protocol.TestRunResponse{
 			OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: actualSHA,
 			Status: "failed", ExitCode: 1, Error: "mkdirtemp: " + err.Error(),
-		}
+			StartedAt: start.Unix(), FinishedAt: time.Now().Unix(),
+		}, false)
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -102,10 +161,11 @@ func runLocalTestScript(ctx context.Context, cwd string, req protocol.TestRunReq
 		mode = 0700
 	}
 	if err := os.WriteFile(scriptPath, content, mode); err != nil {
-		return protocol.TestRunResponse{
+		return finishLog(protocol.TestRunResponse{
 			OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: actualSHA,
 			Status: "failed", ExitCode: 1, Error: "write temp script: " + err.Error(),
-		}
+			StartedAt: start.Unix(), FinishedAt: time.Now().Unix(),
+		}, false)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
@@ -113,17 +173,21 @@ func runLocalTestScript(ctx context.Context, cwd string, req protocol.TestRunReq
 
 	cmd, err := buildLocalTestCmd(runCtx, ext, scriptPath, req.Args)
 	if err != nil {
-		return protocol.TestRunResponse{
+		return finishLog(protocol.TestRunResponse{
 			OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: actualSHA,
 			Status: "rejected", ExitCode: 400, Error: err.Error(),
-		}
+			StartedAt: start.Unix(), FinishedAt: time.Now().Unix(),
+		}, false)
 	}
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
-	outBuf := localCappedBuf{max: localTestMaxOutputBytes}
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	streamW := &localStreamWriter{
+		file: logFile,
+		max:  localTestMaxOutputBytes,
+	}
+	cmd.Stdout = streamW
+	cmd.Stderr = streamW
 
 	runErr := cmd.Run()
 	finished := time.Now()
@@ -151,7 +215,13 @@ func runLocalTestScript(ctx context.Context, cwd string, req protocol.TestRunReq
 		}
 	}
 
-	return protocol.TestRunResponse{
+	streamW.mu.Lock()
+	outStr := streamW.buf.String()
+	truncated := streamW.truncated
+	needNL := streamW.written > 0 && streamW.lastByte != '\n'
+	streamW.mu.Unlock()
+
+	return finishLog(protocol.TestRunResponse{
 		OK:         ok,
 		JobID:      req.JobID,
 		Node:       "local",
@@ -159,13 +229,13 @@ func runLocalTestScript(ctx context.Context, cwd string, req protocol.TestRunReq
 		SHA256:     actualSHA,
 		Status:     status,
 		ExitCode:   exitCode,
-		Output:     outBuf.buf.String(),
-		Truncated:  outBuf.truncated,
+		Output:     outStr,
+		Truncated:  truncated,
 		Error:      errMsg,
 		DurationMs: durMs,
 		StartedAt:  start.Unix(),
 		FinishedAt: finished.Unix(),
-	}
+	}, needNL)
 }
 
 func buildLocalTestCmd(ctx context.Context, ext, scriptPath string, args []string) (*exec.Cmd, error) {
