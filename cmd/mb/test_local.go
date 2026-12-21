@@ -20,7 +20,56 @@ import (
 	"github.com/nieyuanhong/mb/internal/protocol"
 )
 
-const localTestMaxOutputBytes = 4 * 1024 * 1024 // 4 MiB generous cap for local incremental logs
+const (
+	localTestMaxOutputBytes     = 4 * 1024 * 1024 // 4 MiB generous cap for local incremental logs
+	defaultRemoteTestTimeoutSec = 60
+	maxRemoteTestTimeoutSec     = 120
+	defaultLocalTestTimeoutSec  = 120
+	maxLocalTestTimeoutSec      = 600
+	defaultCompanionLocalDir    = "tests/local"
+)
+
+// clampTestTimeout applies pool-specific default and upper timeout bounds
+// (local pool allows up to 600s for long builds/soaks; remote pools cap at 120s).
+func clampTestTimeout(pool string, timeoutSec int) int {
+	if isLocalTestPool(pool) {
+		if timeoutSec <= 0 {
+			return defaultLocalTestTimeoutSec
+		}
+		if timeoutSec > maxLocalTestTimeoutSec {
+			return maxLocalTestTimeoutSec
+		}
+		return timeoutSec
+	}
+	if timeoutSec <= 0 {
+		return defaultRemoteTestTimeoutSec
+	}
+	if timeoutSec > maxRemoteTestTimeoutSec {
+		return maxRemoteTestTimeoutSec
+	}
+	return timeoutSec
+}
+
+// resolveCompanionLocalDir returns the companion local channel directory (default "tests/local")
+// for projects bound to a remote pool, enabling dual-channel remote + local execution without
+// rewriting .mb-test-binding.json. Returns ("", "") if primary is already local or disabled.
+func resolveCompanionLocalDir(rootDir, primaryTestDir, pool, configuredLocalDir string) (string, string) {
+	if isLocalTestPool(pool) {
+		return "", ""
+	}
+	d := strings.TrimSpace(configuredLocalDir)
+	if strings.EqualFold(d, "none") || strings.EqualFold(d, "off") || strings.EqualFold(d, "false") {
+		return "", ""
+	}
+	if d == "" {
+		d = defaultCompanionLocalDir
+	}
+	abs := resolveTestDir(rootDir, d)
+	if filepath.Clean(abs) == filepath.Clean(primaryTestDir) {
+		return "", ""
+	}
+	return d, abs
+}
 
 type localStreamWriter struct {
 	mu        sync.Mutex
@@ -137,13 +186,7 @@ func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.Test
 
 	openLog(actualSHA)
 
-	timeoutSec := req.Timeout
-	if timeoutSec <= 0 {
-		timeoutSec = 60
-	}
-	if timeoutSec > 120 {
-		timeoutSec = 120
-	}
+	timeoutSec := clampTestTimeout("local", req.Timeout)
 
 	tmpDir, err := os.MkdirTemp("", "mb-local-test-"+req.JobID+"-*")
 	if err != nil {
