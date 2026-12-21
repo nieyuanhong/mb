@@ -25,7 +25,7 @@ import (
 
 const (
 	watchStateFilename      = "_state.json"
-	watchReportFormatNotice = ".reports/<job_id>.log (MB_JOB_START..MB_JOB_END; incremental view_file(StartLine=...); legacy .json compat)"
+	watchReportFormatNotice = ".reports/<job_id>.log (MB_JOB_START..MB_JOB_END; incremental view_file(StartLine=...); companion tests/local=local; legacy .json compat)"
 	defaultWatchScanMs      = 20
 	minWatchScanMs          = 10
 	maxWatchScanMs          = 2000
@@ -116,8 +116,8 @@ type fileStabilityEntry struct {
 }
 
 type retryRecord struct {
-	count    int
-	nextTry  time.Time
+	count   int
+	nextTry time.Time
 }
 
 type testDispatchFunc func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse
@@ -418,14 +418,11 @@ func cmdTestWatch(args []string) {
 	if *timeoutSec > 0 {
 		effTimeout = *timeoutSec
 	}
-	if effTimeout > 120 {
-		effTimeout = 120
-	}
+	effTimeout = clampTestTimeout(b.Pool, effTimeout)
 	effWeight := b.DefaultWeight
 	if strings.TrimSpace(*weight) != "" {
 		effWeight = strings.TrimSpace(*weight)
 	}
-
 
 	if *daemon {
 		exe, err := os.Executable()

@@ -404,3 +404,133 @@ func TestGlobalWatcherMultiProjectAndHotRegister(t *testing.T) {
 		t.Fatalf("expected global watch-state.json cleaned up on shutdown, got err=%v", err)
 	}
 }
+
+func TestClampTestTimeout(t *testing.T) {
+	if got := clampTestTimeout("local", 0); got != 120 {
+		t.Fatalf("expected default local timeout 120, got %d", got)
+	}
+	if got := clampTestTimeout("local", 450); got != 450 {
+		t.Fatalf("expected local timeout 450, got %d", got)
+	}
+	if got := clampTestTimeout("pool:local", 999); got != 600 {
+		t.Fatalf("expected capped local timeout 600, got %d", got)
+	}
+	if got := clampTestTimeout("pool:windows-sandbox", 0); got != 60 {
+		t.Fatalf("expected default remote timeout 60, got %d", got)
+	}
+	if got := clampTestTimeout("ii", 300); got != 120 {
+		t.Fatalf("expected capped remote timeout 120, got %d", got)
+	}
+}
+
+func TestGlobalWatcherCompanionLocalChannel(t *testing.T) {
+	cfgDir := filepath.Join(t.TempDir(), "mb-cfg")
+	proj := filepath.Join(t.TempDir(), "dualproj")
+	remoteDir := filepath.Join(proj, "tests", "rightnow")
+	localDir := filepath.Join(proj, "tests", "local")
+	if err := os.MkdirAll(remoteDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _ := json.Marshal(TestBinding{
+		Pool:           "pool:remote-mock",
+		Dir:            "tests/rightnow",
+		DefaultTimeout: 30,
+		DefaultWeight:  "light",
+	})
+	if err := os.WriteFile(filepath.Join(proj, defaultTestBindingFile), raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registerWatchProject(cfgDir, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	var remoteCalls atomic.Int32
+	gw := &globalTestWatcher{
+		cfgDir:      cfgDir,
+		scanMs:      10,
+		heartbeatMs: 250,
+		projects:    make(map[string]*watchedProjectRuntime),
+		active:      make(map[string]TestWatchActiveJob),
+		sem:         make(chan struct{}, 4),
+		dispatchFactory: func(rootDir string, b TestBinding, effTimeout int) (testDispatchFunc, error) {
+			return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+				remoteCalls.Add(1)
+				return protocol.TestRunResponse{
+					OK: true, JobID: req.JobID, Node: "mock-remote", Filename: req.Filename,
+					SHA256: req.SHA256, Status: "ok", ExitCode: 0, Output: "DUAL_REMOTE_OK\n",
+				}
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gw.Run(ctx)
+	}()
+
+	// Wait until global watch-state.json advertises both remoteDir and companion localDir.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if isAnyWatcherFreshForDir(cfgDir, remoteDir, time.Now().UnixMilli()) &&
+			isAnyWatcherFreshForDir(cfgDir, localDir, time.Now().UnixMilli()) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !isAnyWatcherFreshForDir(cfgDir, localDir, time.Now().UnixMilli()) {
+		t.Fatalf("expected global watcher to expose companion local dir %s", localDir)
+	}
+
+	// Drop a remote script into tests/rightnow/ AND a local script into tests/local/ simultaneously
+	// without touching .mb-test-binding.json!
+	if err := os.WriteFile(filepath.Join(remoteDir, "r.ps1"), []byte("Write-Output R\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	lName := "l.sh"
+	lBody := []byte("echo DUAL_LOCAL_OK\n")
+	if runtime.GOOS == "windows" {
+		lName = "l.py"
+		lBody = []byte("print('DUAL_LOCAL_OK')\n")
+	}
+	if err := os.WriteFile(filepath.Join(localDir, lName), lBody, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	waitRep := func(dir, glob string) protocol.TestRunResponse {
+		dl := time.Now().Add(4 * time.Second)
+		for time.Now().Before(dl) {
+			matches, _ := filepath.Glob(filepath.Join(dir, testReportsSubdir, glob))
+			if len(matches) == 1 {
+				if rawRep, err := os.ReadFile(matches[0]); err == nil {
+					if rep, ok := parseLogReport(rawRep); ok {
+						return *rep
+					}
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s in %s", glob, dir)
+		return protocol.TestRunResponse{}
+	}
+
+	repRemote := waitRep(remoteDir, "r-*.log")
+	repLocal := waitRep(localDir, "l-*.log")
+	if !repRemote.OK || repRemote.Node != "mock-remote" || repRemote.Output != "DUAL_REMOTE_OK\n" {
+		t.Fatalf("unexpected remote report: %+v", repRemote)
+	}
+	if !repLocal.OK || repLocal.Node != "local" || !strings.Contains(repLocal.Output, "DUAL_LOCAL_OK") {
+		t.Fatalf("unexpected companion local report: %+v", repLocal)
+	}
+	if got := remoteCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 remote call, got %d", got)
+	}
+
+	cancel()
+	<-done
+}

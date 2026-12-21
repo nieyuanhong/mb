@@ -36,6 +36,7 @@ var (
 type TestBinding struct {
 	Pool           string `json:"pool"`
 	Dir            string `json:"dir"`
+	LocalDir       string `json:"local_dir,omitempty"`
 	DefaultTimeout int    `json:"default_timeout,omitempty"`
 	DefaultWeight  string `json:"default_weight,omitempty"`
 	BoundAt        string `json:"bound_at,omitempty"`
@@ -157,7 +158,7 @@ func loadTestBinding(explicit string) (TestBinding, string, string, error) {
 		b.Dir = defaultTestDir
 	}
 	if b.DefaultTimeout <= 0 {
-		b.DefaultTimeout = 60
+		b.DefaultTimeout = clampTestTimeout(b.Pool, 0)
 	}
 	if strings.TrimSpace(b.DefaultWeight) == "" {
 		b.DefaultWeight = "normal"
@@ -275,9 +276,7 @@ func cmdTestBind(args []string) {
 	if *timeoutSec < 1 {
 		*timeoutSec = 1
 	}
-	if *timeoutSec > 120 {
-		*timeoutSec = 120
-	}
+	*timeoutSec = clampTestTimeout(targetPool, *timeoutSec)
 
 	b := TestBinding{
 		Pool:           targetPool,
@@ -404,9 +403,7 @@ func cmdTestWait(args []string) {
 	if *timeoutSec > 0 {
 		effTimeout = *timeoutSec
 	}
-	if effTimeout > 120 {
-		effTimeout = 120
-	}
+	effTimeout = clampTestTimeout(b.Pool, effTimeout)
 	effWeight := b.DefaultWeight
 	if strings.TrimSpace(*weight) != "" {
 		effWeight = strings.TrimSpace(*weight)

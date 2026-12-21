@@ -34,10 +34,12 @@ type WatchRegistry struct {
 
 // GlobalWatchedProject summarizes one project actively monitored by the global watcher.
 type GlobalWatchedProject struct {
-	RootDir string `json:"root_dir"`
-	Pool    string `json:"pool"`
-	Dir     string `json:"dir"`
-	TestDir string `json:"test_dir"`
+	RootDir      string `json:"root_dir"`
+	Pool         string `json:"pool"`
+	Dir          string `json:"dir"`
+	TestDir      string `json:"test_dir"`
+	LocalDir     string `json:"local_dir,omitempty"`
+	LocalTestDir string `json:"local_test_dir,omitempty"`
 }
 
 // GlobalWatchState is persisted atomically to ~/.config/mb/watch-state.json,
@@ -174,12 +176,18 @@ func isGlobalWatchingDir(st *GlobalWatchState, testDir string) bool {
 	if abs, err := filepath.Abs(target); err == nil {
 		target = filepath.Clean(abs)
 	}
-	for _, p := range st.Projects {
-		cand := filepath.Clean(p.TestDir)
+	matchDir := func(d string) bool {
+		if d == "" {
+			return false
+		}
+		cand := filepath.Clean(d)
 		if abs, err := filepath.Abs(cand); err == nil {
 			cand = filepath.Clean(abs)
 		}
-		if cand == target {
+		return cand == target
+	}
+	for _, p := range st.Projects {
+		if matchDir(p.TestDir) || matchDir(p.LocalTestDir) {
 			return true
 		}
 	}
@@ -225,18 +233,26 @@ func cleanupOwnGlobalWatchState(cfgDir string) {
 	}
 }
 
+type watchedChannel struct {
+	pool       string
+	relDir     string
+	testDir    string
+	effTimeout int
+	effWeight  string
+	keyPrefix  string
+	dispatchFn testDispatchFunc
+	seen       map[string]fileStabilityEntry
+	completed  map[string]bool
+	retries    map[string]retryRecord
+}
+
 type watchedProjectRuntime struct {
 	rootDir        string
 	bindingPath    string
 	bindingModUnix int64
 	binding        TestBinding
-	testDir        string
-	effTimeout     int
-	effWeight      string
-	dispatchFn     testDispatchFunc
-	seen           map[string]fileStabilityEntry
-	completed      map[string]bool
-	retries        map[string]retryRecord
+	primary        *watchedChannel
+	companion      *watchedChannel // optional parallel local channel (tests/local) for remote-bound projects
 }
 
 type globalDispatchFactory func(rootDir string, b TestBinding, effTimeout int) (testDispatchFunc, error)
@@ -354,9 +370,8 @@ func (gw *globalTestWatcher) loadProjectRuntime(rootDir, bindingPath string) (*w
 	if gw.timeoutOverride > 0 {
 		effTimeout = gw.timeoutOverride
 	}
-	if effTimeout > 120 {
-		effTimeout = 120
-	}
+	effTimeout = clampTestTimeout(b.Pool, effTimeout)
+
 	effWeight := b.DefaultWeight
 	if strings.TrimSpace(gw.weightOverride) != "" {
 		effWeight = strings.TrimSpace(gw.weightOverride)
@@ -370,18 +385,47 @@ func (gw *globalTestWatcher) loadProjectRuntime(rootDir, bindingPath string) (*w
 		mod = st.ModTime().UnixNano()
 	}
 	testDir := resolveTestDir(rootDir, b.Dir)
+	repoBase := filepath.Base(rootDir)
+
+	primary := &watchedChannel{
+		pool:       b.Pool,
+		relDir:     b.Dir,
+		testDir:    testDir,
+		effTimeout: effTimeout,
+		effWeight:  effWeight,
+		keyPrefix:  repoBase + "/",
+		dispatchFn: fn,
+		seen:       make(map[string]fileStabilityEntry),
+		completed:  make(map[string]bool),
+		retries:    make(map[string]retryRecord),
+	}
+
+	var companion *watchedChannel
+	if localRel, localAbs := resolveCompanionLocalDir(rootDir, testDir, b.Pool, b.LocalDir); localAbs != "" {
+		localTimeout := clampTestTimeout("local", gw.timeoutOverride)
+		companion = &watchedChannel{
+			pool:       "local",
+			relDir:     localRel,
+			testDir:    localAbs,
+			effTimeout: localTimeout,
+			effWeight:  effWeight,
+			keyPrefix:  repoBase + "/local/",
+			dispatchFn: func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+				return runLocalTestScriptStream(ctx, rootDir, req, logPath)
+			},
+			seen:      make(map[string]fileStabilityEntry),
+			completed: make(map[string]bool),
+			retries:   make(map[string]retryRecord),
+		}
+	}
+
 	return &watchedProjectRuntime{
 		rootDir:        rootDir,
 		bindingPath:    bindingPath,
 		bindingModUnix: mod,
 		binding:        b,
-		testDir:        testDir,
-		effTimeout:     effTimeout,
-		effWeight:      effWeight,
-		dispatchFn:     fn,
-		seen:           make(map[string]fileStabilityEntry),
-		completed:      make(map[string]bool),
-		retries:        make(map[string]retryRecord),
+		primary:        primary,
+		companion:      companion,
 	}, true
 }
 
@@ -394,12 +438,17 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 	}
 	projs := make([]GlobalWatchedProject, 0, len(gw.projects))
 	for _, rt := range gw.projects {
-		projs = append(projs, GlobalWatchedProject{
+		item := GlobalWatchedProject{
 			RootDir: rt.rootDir,
-			Pool:    rt.binding.Pool,
-			Dir:     rt.binding.Dir,
-			TestDir: rt.testDir,
-		})
+			Pool:    rt.primary.pool,
+			Dir:     rt.primary.relDir,
+			TestDir: rt.primary.testDir,
+		}
+		if rt.companion != nil {
+			item.LocalDir = rt.companion.relDir
+			item.LocalTestDir = rt.companion.testDir
+		}
+		projs = append(projs, item)
 	}
 	sort.Slice(projs, func(i, j int) bool { return projs[i].RootDir < projs[j].RootDir })
 	return GlobalWatchState{
@@ -427,17 +476,20 @@ func (gw *globalTestWatcher) scanOnce(ctx context.Context) {
 	}
 	gw.mu.Unlock()
 	for _, rt := range rts {
-		gw.scanProject(ctx, rt)
+		gw.scanChannel(ctx, rt.primary)
+		if rt.companion != nil {
+			gw.scanChannel(ctx, rt.companion)
+		}
 	}
 }
 
-func (gw *globalTestWatcher) scanProject(ctx context.Context, rt *watchedProjectRuntime) {
-	entries, err := os.ReadDir(rt.testDir)
+func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel) {
+	entries, err := os.ReadDir(ch.testDir)
 	if err != nil {
 		return
 	}
 	present := make(map[string]struct{}, len(entries))
-	reportsDir := filepath.Join(rt.testDir, testReportsSubdir)
+	reportsDir := filepath.Join(ch.testDir, testReportsSubdir)
 
 	for _, ent := range entries {
 		if ent.IsDir() {
@@ -457,18 +509,18 @@ func (gw *globalTestWatcher) scanProject(ctx context.Context, rt *watchedProject
 		}
 		present[name] = struct{}{}
 
-		prev, ok := rt.seen[name]
+		prev, ok := ch.seen[name]
 		modUnix := info.ModTime().UnixNano()
 		if !ok || prev.size != info.Size() || prev.modUnix != modUnix {
-			rt.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false}
+			ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false}
 			continue
 		}
 		if !prev.stable {
 			prev.stable = true
-			rt.seen[name] = prev
+			ch.seen[name] = prev
 		}
 
-		fullPath := filepath.Join(rt.testDir, name)
+		fullPath := filepath.Join(ch.testDir, name)
 		content, err := os.ReadFile(fullPath)
 		if err != nil || len(content) == 0 {
 			continue
@@ -481,13 +533,13 @@ func (gw *globalTestWatcher) scanProject(ctx context.Context, rt *watchedProject
 		}
 		reportPath := filepath.Join(reportsDir, jobID+".log")
 
-		activeKey := filepath.Base(rt.rootDir) + "/" + jobID
+		activeKey := ch.keyPrefix + jobID
 		gw.mu.Lock()
-		if _, running := gw.active[activeKey]; running || rt.completed[jobID] {
+		if _, running := gw.active[activeKey]; running || ch.completed[jobID] {
 			gw.mu.Unlock()
 			continue
 		}
-		if rr, hasRetry := rt.retries[jobID]; hasRetry {
+		if rr, hasRetry := ch.retries[jobID]; hasRetry {
 			if rr.count >= maxTransientRetries || time.Now().Before(rr.nextTry) {
 				gw.mu.Unlock()
 				continue
@@ -503,17 +555,17 @@ func (gw *globalTestWatcher) scanProject(ctx context.Context, rt *watchedProject
 
 		gw.flushState()
 		gw.wg.Add(1)
-		go gw.runProjectJob(ctx, rt, activeKey, jobID, name, shaHex, content, reportPath)
+		go gw.runChannelJob(ctx, ch, activeKey, jobID, name, shaHex, content, reportPath)
 	}
 
-	for name := range rt.seen {
+	for name := range ch.seen {
 		if _, ok := present[name]; !ok {
-			delete(rt.seen, name)
+			delete(ch.seen, name)
 		}
 	}
 }
 
-func (gw *globalTestWatcher) runProjectJob(ctx context.Context, rt *watchedProjectRuntime, activeKey, jobID, filename, shaHex string, content []byte, reportPath string) {
+func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChannel, activeKey, jobID, filename, shaHex string, content []byte, reportPath string) {
 	defer gw.wg.Done()
 	select {
 	case gw.sem <- struct{}{}:
@@ -531,10 +583,10 @@ func (gw *globalTestWatcher) runProjectJob(ctx context.Context, rt *watchedProje
 		Filename:   filename,
 		ContentB64: base64.StdEncoding.EncodeToString(content),
 		SHA256:     shaHex,
-		Timeout:    rt.effTimeout,
-		Weight:     rt.effWeight,
+		Timeout:    ch.effTimeout,
+		Weight:     ch.effWeight,
 	}
-	resp := rt.dispatchFn(ctx, req, reportPath)
+	resp := ch.dispatchFn(ctx, req, reportPath)
 	if resp.JobID == "" {
 		resp.JobID = jobID
 	}
@@ -547,19 +599,19 @@ func (gw *globalTestWatcher) runProjectJob(ctx context.Context, rt *watchedProje
 
 	gw.mu.Lock()
 	if resp.Status == "busy" || resp.Status == "error" {
-		rr := rt.retries[jobID]
+		rr := ch.retries[jobID]
 		rr.count++
 		rr.nextTry = time.Now().Add(transientRetryCooldown)
-		rt.retries[jobID] = rr
+		ch.retries[jobID] = rr
 		if rr.count >= maxTransientRetries && !hasCompletedLogFile(reportPath, jobID, shaHex) {
-			_ = writeLogReportAtomic(reportPath, rt.binding.Pool, resp)
+			_ = writeLogReportAtomic(reportPath, ch.pool, resp)
 		}
 	} else {
-		delete(rt.retries, jobID)
+		delete(ch.retries, jobID)
 		if !hasCompletedLogFile(reportPath, jobID, shaHex) {
-			_ = writeLogReportAtomic(reportPath, rt.binding.Pool, resp)
+			_ = writeLogReportAtomic(reportPath, ch.pool, resp)
 		}
-		rt.completed[jobID] = true
+		ch.completed[jobID] = true
 	}
 	delete(gw.active, activeKey)
 	gw.lastActive = time.Now()

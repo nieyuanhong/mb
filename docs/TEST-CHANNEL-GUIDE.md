@@ -163,7 +163,7 @@ git: C:\Program Files\Git\cmd\git.EXE
 === MB_JOB_END {"ok":true,"job_id":"check_toolchain-3f8a91c2","node":"home-runner","filename":"check_toolchain.py","sha256":"...","status":"ok","exit_code":0,"duration_ms":142,"started_at":1797816000,"finished_at":1797816000} ===
 ```
 
-- **本地通道（`-pool local`）**：任务启动立即写入 `MB_JOB_START`，标准输出/错误实时追加落盘（上限放宽至 **4 MiB**），大模型可用 `view_file(StartLine=N)` 按行号增量读取长任务进度，看到 `=== MB_JOB_END {...} ===` 即结束。
+- **本地通道（`-pool local`）**：任务启动立即写入 `MB_JOB_START`，标准输出/错误实时追加落盘（上限放宽至 **4 MiB**、超时上限放宽至 **600s**），大模型可用 `view_file(StartLine=N)` 按行号增量读取长任务进度，看到 `=== MB_JOB_END {...} ===` 即结束。
 - **远端通道（`pool:*` / 节点队列）**：派发时立即写入 `MB_JOB_START`；对超过 `800ms` 的长任务，watcher 通过快车道 `test_status(include_log=true, log_offset=N)` 每 `1.2s` 增量拉取远端输出并实时追加到同一个 `.log`（远端 worker `v1.3.0+` 上限 **256 KiB**；旧版 `v1.2.0` worker 自动平滑退化为完结时一次性落盘），结束时原子写入完整输出与 `MB_JOB_END`。
 - **旧版兼容**：`mb test wait` / `status` / `watch` 优先识别已带 `MB_JOB_END` 的 `.log`，若不存在则自动回退读取旧版 `.reports/<job_id>.json`。如需 CLI 直接输出 JSON，仍可使用 `mb test wait -json`。
 
@@ -183,7 +183,7 @@ git: C:\Program Files\Git\cmd\git.EXE
 ### 备用：本地沙箱通道（`-pool local`，临时备用）
 
 - 沙箱内日常脚本**默认走直接模式**（直接执行 `python3` / `bash` / `go test` / `cargo test`，零弹窗、零额外开销）。
-- 如需在本机复用 `.reports/<job_id>.log` 实时流式报告（4 MiB 上限）或后台热监听，可临时绑定本地备用通道：`mb test bind -pool local -dir tests/local`，随后 `mb test wait` / `mb test watch -daemon` 会在本机临时目录直接执行并实时追加输出同格式日志（`node: "local"`）。
+- 全局监听（`mb test watch -daemon`）会自动为所有已绑定远端池的项目并行开启伴生本地通道 `tests/local/`（无需修改 `.mb-test-binding.json`，超时上限 **600s**，实时输出 4 MiB `.log`；如需禁用可在绑定文件中设 `"local_dir": "none"`）。若纯本地项目需要独立绑定，仍可执行 `.reports/<job_id>.log` 实时流式报告（4 MiB 上限）或后台热监听，可临时绑定本地备用通道：`mb test bind -pool local -dir tests/local`，随后 `mb test wait` / `mb test watch -daemon` 会在本机临时目录直接执行并实时追加输出同格式日志（`node: "local"`）。
 
 ### 案例 3：中途丢失绑定时的处理
 
