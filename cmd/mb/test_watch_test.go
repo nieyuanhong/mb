@@ -534,3 +534,133 @@ func TestGlobalWatcherCompanionLocalChannel(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestBinaryChangeWatcherStability(t *testing.T) {
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "mb-fake")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho v1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newBinaryChangeWatcher(binPath)
+	if w.Check() {
+		t.Fatalf("expected unchanged binary not to trigger reload")
+	}
+
+	// Simulate atomic replacement with a new binary (different size/inode).
+	tmpNew := filepath.Join(dir, "mb-fake.new")
+	if err := os.WriteFile(tmpNew, []byte("#!/bin/sh\necho v2-longer\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpNew, binPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// First check observes change and records pending fingerprint.
+	if w.Check() {
+		t.Fatalf("expected first check after replacement to wait for stability")
+	}
+	// Second check confirms fingerprint is stable and triggers reload.
+	if !w.Check() {
+		t.Fatalf("expected second check after replacement to trigger reload")
+	}
+}
+
+func TestGlobalWatcherDrainsBeforeHotReload(t *testing.T) {
+	cfgDir := t.TempDir()
+	proj := t.TempDir()
+	testDir := filepath.Join(proj, "tests", "rightnow")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	b := TestBinding{Pool: "pool:mock-drain", Dir: "tests/rightnow", DefaultTimeout: 30, DefaultWeight: "light"}
+	raw, _ := json.Marshal(b)
+	if err := os.WriteFile(filepath.Join(proj, defaultTestBindingFile), raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registerWatchProject(cfgDir, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	jobStarted := make(chan struct{})
+	releaseJob := make(chan struct{})
+	reloadCh := make(chan os.Signal, 1)
+
+	gw := &globalTestWatcher{
+		cfgDir:      cfgDir,
+		scanMs:      15,
+		heartbeatMs: 50,
+		idleTimeout: 5 * time.Second,
+		projects:    make(map[string]*watchedProjectRuntime),
+		active:      make(map[string]TestWatchActiveJob),
+		sem:         make(chan struct{}, 2),
+		reloadCh:    reloadCh,
+		dispatchFactory: func(rootDir string, binding TestBinding, effTimeout int) (testDispatchFunc, error) {
+			return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+				close(jobStarted)
+				<-releaseJob
+				return protocol.TestRunResponse{
+					OK:       true,
+					JobID:    req.JobID,
+					Filename: req.Filename,
+					SHA256:   req.SHA256,
+					Status:   "done",
+					ExitCode: 0,
+					Node:     "mock-drain",
+					Output:   "DRAINED_OK\n",
+				}
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- gw.Run(ctx)
+	}()
+
+	if err := os.WriteFile(filepath.Join(testDir, "slow.sh"), []byte("echo slow\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-jobStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for job to start")
+	}
+
+	// Trigger reload while job is active.
+	reloadCh <- os.Interrupt
+
+	// Watcher must enter draining state and NOT return before job finishes.
+	select {
+	case got := <-resCh:
+		t.Fatalf("watcher exited early while job was active (shouldReload=%v)", got)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if st, err := readGlobalWatchState(cfgDir); err != nil || !st.Draining {
+		t.Fatalf("expected draining=true in watch-state.json, got err=%v state=%+v", err, st)
+	}
+
+	// Release the in-flight job; watcher should finish draining and return shouldReload=true.
+	close(releaseJob)
+	select {
+	case shouldReload := <-resCh:
+		if !shouldReload {
+			t.Fatalf("expected Run to return shouldReload=true")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for draining watcher to return")
+	}
+
+	// State file must be preserved across reload (not deleted).
+	if _, err := os.Stat(globalWatchStatePath(cfgDir)); err != nil {
+		t.Fatalf("expected watch-state.json to be preserved across reload: %v", err)
+	}
+	// Completed report must exist.
+	matches, _ := filepath.Glob(filepath.Join(testDir, testReportsSubdir, "slow-*.log"))
+	if len(matches) != 1 {
+		t.Fatalf("expected completed .log report after drain, got %v", matches)
+	}
+}

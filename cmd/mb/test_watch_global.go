@@ -50,7 +50,9 @@ type GlobalWatchState struct {
 	ReportFormat    string                        `json:"report_format,omitempty"`
 	Mode            string                        `json:"mode"`
 	ScanMs          int                           `json:"scan_ms"`
+	StartedAtUnixMs int64                         `json:"started_at_unix_ms,omitempty"`
 	HeartbeatUnixMs int64                         `json:"heartbeat_unix_ms"`
+	Draining        bool                          `json:"draining,omitempty"`
 	Projects        []GlobalWatchedProject        `json:"projects"`
 	Active          map[string]TestWatchActiveJob `json:"active"`
 }
@@ -270,7 +272,12 @@ type globalTestWatcher struct {
 	regLoaded  bool
 	projects   map[string]*watchedProjectRuntime
 
+	startedAtUnixMs int64
+	binWatcher      *binaryChangeWatcher
+	reloadCh        <-chan os.Signal
+
 	mu         sync.Mutex
+	draining   bool
 	active     map[string]TestWatchActiveJob
 	lastActive time.Time
 	sem        chan struct{}
@@ -457,7 +464,9 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 		ReportFormat:    watchReportFormatNotice,
 		Mode:            "global",
 		ScanMs:          gw.scanMs,
+		StartedAtUnixMs: gw.startedAtUnixMs,
 		HeartbeatUnixMs: time.Now().UnixMilli(),
+		Draining:        gw.draining,
 		Projects:        projs,
 		Active:          activeCopy,
 	}
@@ -620,13 +629,42 @@ func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChann
 	gw.flushState()
 }
 
-func (gw *globalTestWatcher) Run(ctx context.Context) {
+func (gw *globalTestWatcher) activeCount() int {
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	return len(gw.active)
+}
+
+func (gw *globalTestWatcher) beginDrain(reason string) bool {
+	gw.mu.Lock()
+	already := gw.draining
+	gw.draining = true
+	active := len(gw.active)
+	gw.mu.Unlock()
+	if !already {
+		fmt.Fprintf(os.Stderr, "[mb test watch global] pid=%d reload requested (%s); draining active=%d\n",
+			os.Getpid(), reason, active)
+		gw.flushState()
+	}
+	return active == 0
+}
+
+func (gw *globalTestWatcher) isDraining() bool {
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	return gw.draining
+}
+
+func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
+	gw.startedAtUnixMs = time.Now().UnixMilli()
 	gw.lastActive = time.Now()
 	gw.syncRegistry()
 	gw.flushState()
 	defer func() {
 		gw.wg.Wait()
-		cleanupOwnGlobalWatchState(gw.cfgDir)
+		if !shouldReload {
+			cleanupOwnGlobalWatchState(gw.cfgDir)
+		}
 	}()
 
 	scanTicker := time.NewTicker(time.Duration(gw.scanMs) * time.Millisecond)
@@ -639,17 +677,38 @@ func (gw *globalTestWatcher) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
+		case <-gw.reloadCh:
+			if gw.beginDrain("SIGHUP") {
+				return true
+			}
 		case <-scanTicker.C:
+			if gw.isDraining() {
+				if gw.activeCount() == 0 {
+					return true
+				}
+				continue
+			}
 			gw.scanOnce(ctx)
 		case <-hbTicker.C:
+			if !gw.isDraining() && gw.binWatcher != nil && gw.binWatcher.Check() {
+				if gw.beginDrain("binary_updated") {
+					return true
+				}
+			}
 			gw.flushState()
+			if gw.isDraining() {
+				if gw.activeCount() == 0 {
+					return true
+				}
+				continue
+			}
 			if gw.idleTimeout > 0 {
 				gw.mu.Lock()
 				idle := len(gw.active) == 0 && time.Since(gw.lastActive) >= gw.idleTimeout
 				gw.mu.Unlock()
 				if idle {
-					return
+					return false
 				}
 			}
 		}

@@ -355,6 +355,7 @@ func cmdTestWatch(args []string) {
 	weight := fs.String("weight", "", "Override task weight (light|normal|heavy)")
 	idle := fs.Duration("idle", defaultWatchIdle, "Auto-exit after idle duration (default 15m; 0 = run until stopped)")
 	daemon := fs.Bool("daemon", false, "Detach into background (Setsid) and return immediately once state file is live")
+	restart := fs.Bool("restart", false, "Gracefully reload the running global watcher (drains active jobs; starts one if not running)")
 	keyHex := fs.String("key", "", "Optional explicit 64-hex queue key")
 	relayURL := fs.String("relay", "", "Override relay URL (single endpoint)")
 	token := fs.String("token", "", "Override MB_INGRESS_TOKEN")
@@ -374,7 +375,7 @@ func cmdTestWatch(args []string) {
 	}
 
 	if !*single && strings.TrimSpace(*bindingFile) == "" {
-		cmdTestWatchGlobal(*scanMs, *heartbeatMs, *timeoutSec, *weight, *idle, *daemon, *keyHex, *relayURL, *token)
+		cmdTestWatchGlobal(*scanMs, *heartbeatMs, *timeoutSec, *weight, *idle, *daemon, *restart, *keyHex, *relayURL, *token)
 		return
 	}
 
@@ -627,7 +628,7 @@ func makeRelayTestDispatch(sc *client.SmartClient, key []byte, pool string, time
 	}
 }
 
-func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle time.Duration, daemon bool, keyHex, relayURL, token string) {
+func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle time.Duration, daemon, restart bool, keyHex, relayURL, token string) {
 	cfgDir, err := resolveWatchConfigDir()
 	if err != nil {
 		fatal(err)
@@ -640,19 +641,82 @@ func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle
 		_, _ = registerWatchProject(cfgDir, rootDir)
 	}
 
+	// Graceful hot-reload or clean restart of an existing global watcher.
+	if restart {
+		if existing, err := readGlobalWatchState(cfgDir); err == nil && existing.PID != os.Getpid() && isGlobalWatchStateFresh(existing, time.Now().UnixMilli()) {
+			if existing.StartedAtUnixMs == 0 {
+				// Pre-v1.3.2 watcher does not trap SIGHUP; gracefully stop when idle and respawn.
+				if len(existing.Active) > 0 {
+					fatal(fmt.Errorf("running legacy watcher pid=%d has %d active job(s); wait until idle before restarting", existing.PID, len(existing.Active)))
+				}
+				if err := terminateWatchProcess(existing.PID); err != nil {
+					fatal(fmt.Errorf("stop legacy watcher pid=%d: %w", existing.PID, err))
+				}
+				waitEnd := time.Now().Add(3 * time.Second)
+				for time.Now().Before(waitEnd) && isProcessAlive(existing.PID) {
+					time.Sleep(50 * time.Millisecond)
+				}
+				daemon = true
+			} else {
+				if err := signalWatchReload(existing.PID); err != nil {
+					fatal(fmt.Errorf("signal reload to watcher pid=%d: %w", existing.PID, err))
+				}
+				waitEnd := time.Now().Add(5 * time.Second)
+				for time.Now().Before(waitEnd) {
+					if st, rErr := readGlobalWatchState(cfgDir); rErr == nil && isGlobalWatchStateFresh(st, time.Now().UnixMilli()) {
+						if st.StartedAtUnixMs > existing.StartedAtUnixMs || st.Version != existing.Version || st.PID != existing.PID {
+							printJSON(map[string]any{
+								"ok":                 true,
+								"reloaded":           true,
+								"mode":               "global",
+								"pid":                st.PID,
+								"version":            st.Version,
+								"prev_version":       existing.Version,
+								"started_at_unix_ms": st.StartedAtUnixMs,
+								"state_file":         globalWatchStatePath(cfgDir),
+							})
+							return
+						}
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				st, _ := readGlobalWatchState(cfgDir)
+				activeCount := 0
+				if st != nil {
+					activeCount = len(st.Active)
+				}
+				printJSON(map[string]any{
+					"ok":          true,
+					"draining":    true,
+					"mode":        "global",
+					"pid":         existing.PID,
+					"active_jobs": activeCount,
+					"state_file":  globalWatchStatePath(cfgDir),
+				})
+				return
+			}
+		} else {
+			// Not running; start a fresh daemon.
+			daemon = true
+		}
+	}
+
 	// Single-instance guard using global watch-state.json heartbeat freshness.
-	if existing, err := readGlobalWatchState(cfgDir); err == nil {
-		if existing.PID != os.Getpid() && isGlobalWatchStateFresh(existing, time.Now().UnixMilli()) {
-			printJSON(map[string]any{
-				"ok":              true,
-				"already_running": true,
-				"mode":            "global",
-				"pid":             existing.PID,
-				"state_file":      globalWatchStatePath(cfgDir),
-				"registry_file":   watchRegistryPath(cfgDir),
-				"projects":        existing.Projects,
-			})
-			return
+	if !restart {
+		if existing, err := readGlobalWatchState(cfgDir); err == nil {
+			if existing.PID != os.Getpid() && isGlobalWatchStateFresh(existing, time.Now().UnixMilli()) {
+				printJSON(map[string]any{
+					"ok":              true,
+					"already_running": true,
+					"mode":            "global",
+					"pid":             existing.PID,
+					"version":         existing.Version,
+					"state_file":      globalWatchStatePath(cfgDir),
+					"registry_file":   watchRegistryPath(cfgDir),
+					"projects":        existing.Projects,
+				})
+				return
+			}
 		}
 	}
 
@@ -761,7 +825,21 @@ func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle
 			return makeRelayTestDispatch(sc, key, b.Pool, effTimeout), nil
 		},
 	}
-	fmt.Fprintf(os.Stderr, "[mb test watch global] pid=%d scan=%dms state=%s registry=%s\n",
-		os.Getpid(), scanMs, globalWatchStatePath(cfgDir), watchRegistryPath(cfgDir))
-	gw.Run(ctx)
+	exePath := resolveCurrentExecutablePath()
+	reloadCh := make(chan os.Signal, 2)
+	registerReloadSignal(reloadCh)
+	defer signal.Stop(reloadCh)
+	gw.binWatcher = newBinaryChangeWatcher(exePath)
+	gw.reloadCh = reloadCh
+
+	fmt.Fprintf(os.Stderr, "[mb test watch global] pid=%d version=%s scan=%dms state=%s registry=%s\n",
+		os.Getpid(), version.Version, scanMs, globalWatchStatePath(cfgDir), watchRegistryPath(cfgDir))
+	if gw.Run(ctx) {
+		fmt.Fprintf(os.Stderr, "[mb test watch global] pid=%d re-execing %s\n", os.Getpid(), exePath)
+		if err := reexecSelf(exePath, os.Args); err != nil {
+			fmt.Fprintf(os.Stderr, "[mb test watch global] pid=%d re-exec failed: %v\n", os.Getpid(), err)
+			cleanupOwnGlobalWatchState(cfgDir)
+			os.Exit(1)
+		}
+	}
 }
