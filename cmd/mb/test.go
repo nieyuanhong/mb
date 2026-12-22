@@ -174,7 +174,7 @@ func resolveTestDir(rootDir, configuredDir string) string {
 	return filepath.Join(rootDir, configuredDir)
 }
 
-func computeTestJobID(filename, shaHex string) string {
+func computeTestStem(filename string) string {
 	base := strings.TrimSuffix(filename, filepath.Ext(filename))
 	stem := nonSafeJobIDChars.ReplaceAllString(base, "-")
 	stem = strings.Trim(stem, "-._")
@@ -184,6 +184,11 @@ func computeTestJobID(filename, shaHex string) string {
 	if len(stem) > 48 {
 		stem = stem[:48]
 	}
+	return stem
+}
+
+func computeTestJobID(filename, shaHex string) string {
+	stem := computeTestStem(filename)
 	short := shaHex
 	if len(short) > 8 {
 		short = short[:8]

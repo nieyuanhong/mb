@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nieyuanhong/mb/internal/protocol"
 )
@@ -79,7 +80,11 @@ func writeLogStartHeader(logPath, jobID, filename, sha256Hex, pool string, start
 		return err
 	}
 	line := formatLogStartLine(jobID, filename, sha256Hex, pool, startedAt)
-	return os.WriteFile(logPath, []byte(line), 0644)
+	if err := os.WriteFile(logPath, []byte(line), 0644); err != nil {
+		return err
+	}
+	updateLatestLogSymlink(logPath, filename)
+	return nil
 }
 
 func writeLogReportAtomic(logPath, pool string, resp protocol.TestRunResponse) error {
@@ -100,7 +105,34 @@ func writeLogReportAtomic(logPath, pool string, resp protocol.TestRunResponse) e
 	if err := os.WriteFile(tmp, buf.Bytes(), 0644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, logPath)
+	if err := os.Rename(tmp, logPath); err != nil {
+		return err
+	}
+	updateLatestLogSymlink(logPath, resp.Filename)
+	return nil
+}
+
+// updateLatestLogSymlink atomically maintains a deterministic .reports/<stem>.log symlink
+// pointing to the latest hashed report file (<stem>-<hash>.log) in the same directory.
+// Best-effort: silently skipped on platforms/filesystems where symlinks are unavailable.
+func updateLatestLogSymlink(logPath, filename string) {
+	if logPath == "" || filename == "" {
+		return
+	}
+	dir := filepath.Dir(logPath)
+	linkPath := filepath.Join(dir, computeTestStem(filename)+".log")
+	if filepath.Clean(linkPath) == filepath.Clean(logPath) {
+		return
+	}
+	target := filepath.Base(logPath)
+	tmpLink := fmt.Sprintf("%s.%d.%d.lnk", linkPath, os.Getpid(), time.Now().UnixNano())
+	if err := os.Symlink(target, tmpLink); err == nil {
+		if err := os.Rename(tmpLink, linkPath); err != nil {
+			_ = os.Remove(tmpLink)
+			_ = os.Remove(linkPath)
+			_ = os.Symlink(target, linkPath)
+		}
+	}
 }
 
 // parseLogReport parses a completed single-file .log report containing a trailing MB_JOB_END footer.

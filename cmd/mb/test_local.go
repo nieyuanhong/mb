@@ -142,6 +142,7 @@ func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.Test
 		}
 		logFile = f
 		_, _ = logFile.WriteString(formatLogStartLine(req.JobID, req.Filename, shaHex, "local", start.Unix()))
+		updateLatestLogSymlink(logPath, req.Filename)
 	}
 	finishLog := func(resp protocol.TestRunResponse, needNewline bool) protocol.TestRunResponse {
 		if logFile != nil {
@@ -225,6 +226,7 @@ func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.Test
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
+	cmd.Env = sanitizeLocalTestEnv(os.Environ())
 	streamW := &localStreamWriter{
 		file: logFile,
 		max:  localTestMaxOutputBytes,
@@ -304,4 +306,19 @@ func buildLocalTestCmd(ctx context.Context, ext, scriptPath string, args []strin
 	default:
 		return nil, fmt.Errorf("unsupported script extension: %s", ext)
 	}
+}
+
+// sanitizeLocalTestEnv strips GH_TOKEN and GITHUB_TOKEN inherited from the mb daemon
+// so tests/local/ scripts invoking gh use the user's native ~/.config/gh/hosts.yml
+// credentials instead of a scoped mailbox PAT.
+func sanitizeLocalTestEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && (strings.EqualFold(k, "GH_TOKEN") || strings.EqualFold(k, "GITHUB_TOKEN")) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
