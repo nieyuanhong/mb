@@ -664,3 +664,215 @@ func TestGlobalWatcherDrainsBeforeHotReload(t *testing.T) {
 		t.Fatalf("expected completed .log report after drain, got %v", matches)
 	}
 }
+
+func TestGlobalWatcherDegradedAndAutoRecovery(t *testing.T) {
+	cfgDir := t.TempDir()
+	proj := t.TempDir()
+	// Register an empty directory (simulating an unmounted FUSE/CoW worktree).
+	if _, err := registerWatchProject(cfgDir, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	gw := &globalTestWatcher{
+		cfgDir:      cfgDir,
+		scanMs:      20,
+		heartbeatMs: 40,
+		idleTimeout: 5 * time.Second,
+		projects:    make(map[string]*watchedProjectRuntime),
+		active:      make(map[string]TestWatchActiveJob),
+		sem:         make(chan struct{}, 2),
+		dispatchFactory: func(rootDir string, binding TestBinding, effTimeout int) (testDispatchFunc, error) {
+			return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+				return protocol.TestRunResponse{
+					OK:       true,
+					JobID:    req.JobID,
+					Filename: req.Filename,
+					SHA256:   req.SHA256,
+					Status:   "done",
+					ExitCode: 0,
+					Node:     "mock-recover",
+					Output:   "RECOVERED_OK\n",
+				}
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gw.Run(ctx)
+	}()
+
+	// 1. Verify project is kept in watch-registry.json and marked degraded (unmounted_or_empty).
+	deadline := time.Now().Add(2 * time.Second)
+	var degradedSeen bool
+	for time.Now().Before(deadline) {
+		if st, err := readGlobalWatchState(cfgDir); err == nil {
+			for _, p := range st.Projects {
+				if p.RootDir == proj && p.Status == "degraded" && p.DegradedReason == "unmounted_or_empty" {
+					degradedSeen = true
+					break
+				}
+			}
+		}
+		if degradedSeen {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !degradedSeen {
+		t.Fatalf("expected project %s to be marked degraded/unmounted_or_empty in watch-state.json", proj)
+	}
+	roots, err := loadWatchRegistry(cfgDir)
+	if err != nil || len(roots) != 1 || roots[0] != proj {
+		t.Fatalf("expected project to remain in watch-registry.json, got err=%v roots=%v", err, roots)
+	}
+
+	// 2. Simulate FUSE remount: binding file and tests/rightnow reappear.
+	testDir := filepath.Join(proj, "tests", "rightnow")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	b := TestBinding{Pool: "pool:mock-recover", Dir: "tests/rightnow", DefaultTimeout: 30, DefaultWeight: "light"}
+	raw, _ := json.Marshal(b)
+	if err := os.WriteFile(filepath.Join(proj, defaultTestBindingFile), raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Verify auto-recovery to active without re-binding or restarting watcher.
+	deadline = time.Now().Add(2 * time.Second)
+	var recovered bool
+	for time.Now().Before(deadline) {
+		if st, err := readGlobalWatchState(cfgDir); err == nil {
+			for _, p := range st.Projects {
+				if p.RootDir == proj && p.Status == "active" && p.LocalDir == "tests/local" {
+					recovered = true
+					break
+				}
+			}
+		}
+		if recovered {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatalf("expected project %s to auto-recover to active after remount", proj)
+	}
+
+	// 4. Drop a script and confirm it executes and writes a .log report.
+	if err := os.WriteFile(filepath.Join(testDir, "after_remount.sh"), []byte("echo ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	var gotReport bool
+	for time.Now().Before(deadline) {
+		matches, _ := filepath.Glob(filepath.Join(testDir, testReportsSubdir, "after_remount-*.log"))
+		if len(matches) == 1 {
+			if rawRep, err := os.ReadFile(matches[0]); err == nil {
+				if rep, ok := parseLogReport(rawRep); ok && rep.OK && rep.Output == "RECOVERED_OK\n" {
+					gotReport = true
+					break
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !gotReport {
+		t.Fatalf("expected script dropped after remount to execute and produce .log report")
+	}
+
+	cancel()
+	<-done
+}
+
+func TestGlobalWatcherInotifyFastDispatch(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("inotify test runs on Linux")
+	}
+	cfgDir := t.TempDir()
+	proj := t.TempDir()
+	testDir := filepath.Join(proj, "tests", "rightnow")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	b := TestBinding{Pool: "pool:mock-fast", Dir: "tests/rightnow", DefaultTimeout: 30, DefaultWeight: "light"}
+	raw, _ := json.Marshal(b)
+	if err := os.WriteFile(filepath.Join(proj, defaultTestBindingFile), raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registerWatchProject(cfgDir, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	gw := &globalTestWatcher{
+		cfgDir:      cfgDir,
+		scanMs:      10, // Even with -scan-ms 10, effectiveScanMs rises to 1500ms under inotify
+		heartbeatMs: 500,
+		idleTimeout: 5 * time.Second,
+		projects:    make(map[string]*watchedProjectRuntime),
+		active:      make(map[string]TestWatchActiveJob),
+		sem:         make(chan struct{}, 2),
+		dispatchFactory: func(rootDir string, binding TestBinding, effTimeout int) (testDispatchFunc, error) {
+			return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+				return protocol.TestRunResponse{
+					OK:       true,
+					JobID:    req.JobID,
+					Filename: req.Filename,
+					SHA256:   req.SHA256,
+					Status:   "done",
+					ExitCode: 0,
+					Node:     "mock-fast",
+					Output:   "INOTIFY_FAST_OK\n",
+				}
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gw.Run(ctx)
+	}()
+
+	// Wait until watcher state advertises inotify=true and effective_scan_ms >= 1500.
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		if st, err := readGlobalWatchState(cfgDir); err == nil && st.Inotify && st.EffectiveScanMs >= 1500 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	st, err := readGlobalWatchState(cfgDir)
+	if err != nil || !st.Inotify || st.EffectiveScanMs < 1500 {
+		t.Fatalf("expected inotify=true and effective_scan_ms>=1500, got err=%v st=%+v", err, st)
+	}
+
+	// Drop a script and verify it completes in <500ms (much faster than the 1500ms fallback sweep).
+	start := time.Now()
+	if err := os.WriteFile(filepath.Join(testDir, "fast.sh"), []byte("echo fast\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var elapsed time.Duration
+	dl = time.Now().Add(1 * time.Second)
+	for time.Now().Before(dl) {
+		matches, _ := filepath.Glob(filepath.Join(testDir, testReportsSubdir, "fast-*.log"))
+		if len(matches) == 1 {
+			if rawRep, err := os.ReadFile(matches[0]); err == nil {
+				if rep, ok := parseLogReport(rawRep); ok && rep.OK {
+					elapsed = time.Since(start)
+					break
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if elapsed == 0 || elapsed > 600*time.Millisecond {
+		t.Fatalf("expected inotify dispatch under 600ms, got elapsed=%v", elapsed)
+	}
+
+	cancel()
+	<-done
+}

@@ -8,7 +8,7 @@
 flowchart LR
   subgraph Sandbox["沙箱 / 大模型侧（生产者，不指定设备）"]
     W["1. 写临时脚本<br/>tests/rightnow/*.ps1|.py|.sh"]
-    D["2. mb test watch -daemon<br/>(10-20ms 扫描, 15m 空闲退出)<br/>或无参 mb test wait"]
+    D["2. mb test watch -daemon<br/>(Linux inotify 事件驱动 / 150ms 轮询, 15m 空闲退出)<br/>或无参 mb test wait"]
     S["单文件状态机<br/>.reports/_state.json<br/>(心跳 + 活跃任务表)"]
     R["5. 单文件日志报告<br/>.reports/&lt;job_id&gt;.log<br/>(本地实时流式/远端统一格式，兼容旧 .json)"]
     W --> D
@@ -140,7 +140,7 @@ EOF
 mb test wait -weight light
 
 # 方式 B：高频连续调试时，后台拉起 10–20ms 监听（自动维护单个 _state.json 心跳+活跃表，写脚本即自动跑完落盘报告）
-mb test watch -daemon -scan-ms 10 -weight light
+mb test watch -daemon -weight light
 ```
 
 典型输出：
@@ -171,9 +171,10 @@ git: C:\Program Files\Git\cmd\git.EXE
 
 ### 全局监听模式（`mb test watch -daemon`）与目录注册表
 
-高频连续修改测试脚本或跨兄弟项目开发时，开场只需执行一次 `mb test watch -daemon` 即可拉起**全局单守护进程**（默认 `20ms` 扫描、支持 `-scan-ms 10`，空闲 `15m` 自动退出，保留 `-single` 仅盯单项目）：
+高频连续修改测试脚本或跨兄弟项目开发时，开场只需执行一次 `mb test watch -daemon` 即可拉起**全局单守护进程**（Linux 原生 `inotify` 事件驱动 + `1500ms` 兜底扫描，非 Linux 默认 `150ms` 自适应节流，空闲 `15m` 自动退出，保留 `-single` 仅盯单项目）：
 - **自动目录注册表**：每次 `mb test bind` 自动把项目根目录登记到 `~/.config/mb/watch-registry.json`，全局监听 20ms 内热加载生效，各项目严格按各自的 `.mb-test-binding.json` 路由到对应池（远端池 / `local` 互不串台）。
 - **全局单文件状态机**：原子维护 `~/.config/mb/watch-state.json`（含 `pid`、`heartbeat_unix_ms`、`projects` 监听列表、`active` 活跃任务表），一眼可核对当前监听的全部目录。
+- **防 FUSE 掉挂静默摘除与可观测性（`v1.3.3+`）**：已注册项目若因 FUSE/CoW 工作树暂时未挂载导致 `.mb-test-binding.json` 不可见，**不再从 `watch-registry.json` 静默摘除**，而是标记为 `status: "degraded"`（附 `degraded_reason` 如 `unmounted_or_empty`），重挂恢复可读后自动切回 `active`。支持 `mb test watch -status` 一键查看所有纳管项目的通道与健康态。
 - **二进制自动热更新（`v1.3.2+`）**：全局监听每秒轻量检查自身可执行文件指纹（`mtime/size/inode` + 连续两拍稳定校验）；检测到 `mb` 被新版本替换或收到 `SIGHUP` 时自动进入 `draining` 状态，等 `active` 在途任务全部写完 `.log` 后通过 `syscall.Exec` 原地无缝热切换（Linux 保持 PID、参数和日志句柄不变，Windows 脱离拉起新进程后退出）。也可随时执行 `mb test watch -restart` 显式触发优雅热重载。
 - **单文件探活 + 活跃态**：原子维护 `tests/rightnow/.reports/_state.json`（含 `pid`、`heartbeat_unix_ms`、`active` 活跃任务表），不再分散多个 `.heartbeat`/`.running` 零碎文件。
 - **自动防重与休眠恢复**：重复启动时若检测到 `_state.json` 心跳新鲜（`< 5s`）会自动和平退出（`already_running: true`）；若沙箱休眠导致心跳过期，下次启动自动接管，无需手动清锁。
