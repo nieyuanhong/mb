@@ -34,12 +34,14 @@ type WatchRegistry struct {
 
 // GlobalWatchedProject summarizes one project actively monitored by the global watcher.
 type GlobalWatchedProject struct {
-	RootDir      string `json:"root_dir"`
-	Pool         string `json:"pool"`
-	Dir          string `json:"dir"`
-	TestDir      string `json:"test_dir"`
-	LocalDir     string `json:"local_dir,omitempty"`
-	LocalTestDir string `json:"local_test_dir,omitempty"`
+	RootDir        string `json:"root_dir"`
+	Status         string `json:"status,omitempty"`
+	DegradedReason string `json:"degraded_reason,omitempty"`
+	Pool           string `json:"pool,omitempty"`
+	Dir            string `json:"dir,omitempty"`
+	TestDir        string `json:"test_dir,omitempty"`
+	LocalDir       string `json:"local_dir,omitempty"`
+	LocalTestDir   string `json:"local_test_dir,omitempty"`
 }
 
 // GlobalWatchState is persisted atomically to ~/.config/mb/watch-state.json,
@@ -49,7 +51,9 @@ type GlobalWatchState struct {
 	Version         string                        `json:"version,omitempty"`
 	ReportFormat    string                        `json:"report_format,omitempty"`
 	Mode            string                        `json:"mode"`
+	Inotify         bool                          `json:"inotify,omitempty"`
 	ScanMs          int                           `json:"scan_ms"`
+	EffectiveScanMs int                           `json:"effective_scan_ms,omitempty"`
 	StartedAtUnixMs int64                         `json:"started_at_unix_ms,omitempty"`
 	HeartbeatUnixMs int64                         `json:"heartbeat_unix_ms"`
 	Draining        bool                          `json:"draining,omitempty"`
@@ -268,11 +272,16 @@ type globalTestWatcher struct {
 	idleTimeout     time.Duration
 	dispatchFactory globalDispatchFactory
 
-	regModUnix int64
-	regLoaded  bool
-	projects   map[string]*watchedProjectRuntime
+	regModUnix      int64
+	regLoaded       bool
+	registeredRoots []string
+	projects        map[string]*watchedProjectRuntime
+	degraded        map[string]string
 
 	startedAtUnixMs int64
+	effectiveScanMs int
+	useInotify      bool
+	notifier        *dirNotifier
 	binWatcher      *binaryChangeWatcher
 	reloadCh        <-chan os.Signal
 
@@ -282,6 +291,59 @@ type globalTestWatcher struct {
 	lastActive time.Time
 	sem        chan struct{}
 	wg         sync.WaitGroup
+}
+
+func diagnoseMissingBinding(rootDir, bindingPath string) string {
+	info, err := os.Stat(rootDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "dir_not_found"
+		}
+		return "unreadable_dir"
+	}
+	if !info.IsDir() {
+		return "not_a_directory"
+	}
+	entries, err := os.ReadDir(rootDir)
+	if err == nil && len(entries) == 0 {
+		return "unmounted_or_empty"
+	}
+	if _, bErr := os.Stat(bindingPath); bErr != nil {
+		return "missing_binding_file"
+	}
+	return "invalid_binding"
+}
+
+func (gw *globalTestWatcher) syncNotifierDirs() {
+	if gw.notifier == nil {
+		return
+	}
+	gw.mu.Lock()
+	dirs := make([]string, 0, len(gw.projects)*2)
+	for _, rt := range gw.projects {
+		if rt.primary != nil {
+			dirs = append(dirs, rt.primary.testDir)
+		}
+		if rt.companion != nil {
+			dirs = append(dirs, rt.companion.testDir)
+		}
+	}
+	gw.mu.Unlock()
+	gw.notifier.SyncDirs(dirs)
+}
+
+func (gw *globalTestWatcher) markDegraded(root, reason string) {
+	gw.mu.Lock()
+	if gw.degraded == nil {
+		gw.degraded = make(map[string]string)
+	}
+	delete(gw.projects, root)
+	prev, existed := gw.degraded[root]
+	gw.degraded[root] = reason
+	gw.mu.Unlock()
+	if !existed || prev != reason {
+		fmt.Fprintf(os.Stderr, "[mb test watch global] project degraded: %s (reason=%s); kept in registry for auto-recovery\n", root, reason)
+	}
 }
 
 func (gw *globalTestWatcher) syncRegistry() {
@@ -304,28 +366,10 @@ func (gw *globalTestWatcher) syncRegistry() {
 	if regChanged {
 		gw.regLoaded = true
 		roots, _ := loadWatchRegistry(gw.cfgDir)
+		gw.registeredRoots = roots
 		desired := make(map[string]struct{}, len(roots))
-		validRoots := make([]string, 0, len(roots))
-		pruned := false
-
 		for _, root := range roots {
-			bindingPath := filepath.Join(root, defaultTestBindingFile)
-			if _, sErr := os.Stat(bindingPath); sErr != nil {
-				pruned = true
-				continue
-			}
 			desired[root] = struct{}{}
-			validRoots = append(validRoots, root)
-			gw.mu.Lock()
-			_, exists := gw.projects[root]
-			gw.mu.Unlock()
-			if !exists {
-				if rt, ok := gw.loadProjectRuntime(root, bindingPath); ok {
-					gw.mu.Lock()
-					gw.projects[root] = rt
-					gw.mu.Unlock()
-				}
-			}
 		}
 		gw.mu.Lock()
 		for root := range gw.projects {
@@ -333,39 +377,46 @@ func (gw *globalTestWatcher) syncRegistry() {
 				delete(gw.projects, root)
 			}
 		}
-		gw.mu.Unlock()
-		if pruned {
-			_ = saveWatchRegistryAtomic(gw.cfgDir, validRoots)
-			if st2, err2 := os.Stat(regPath); err2 == nil {
-				gw.regModUnix = st2.ModTime().UnixNano()
+		for root := range gw.degraded {
+			if _, ok := desired[root]; !ok {
+				delete(gw.degraded, root)
 			}
 		}
+		gw.mu.Unlock()
 	}
 
-	// Check for updated .mb-test-binding.json in active projects (e.g. re-bound pool or dir).
-	gw.mu.Lock()
-	snap := make([]*watchedProjectRuntime, 0, len(gw.projects))
-	for _, rt := range gw.projects {
-		snap = append(snap, rt)
-	}
-	gw.mu.Unlock()
-	for _, rt := range snap {
-		bst, err := os.Stat(rt.bindingPath)
-		if err != nil {
-			gw.mu.Lock()
-			delete(gw.projects, rt.rootDir)
-			gw.mu.Unlock()
+	// Evaluate every registered root without ever pruning watch-registry.json.
+	// Temporarily unreadable or unmounted FUSE/CoW worktrees enter degraded state
+	// and automatically recover as soon as .mb-test-binding.json becomes readable again.
+	for _, root := range gw.registeredRoots {
+		bindingPath := filepath.Join(root, defaultTestBindingFile)
+		bst, sErr := os.Stat(bindingPath)
+		if sErr != nil {
+			gw.markDegraded(root, diagnoseMissingBinding(root, bindingPath))
 			continue
 		}
 		mod := bst.ModTime().UnixNano()
-		if mod != rt.bindingModUnix {
-			if updated, ok := gw.loadProjectRuntime(rt.rootDir, rt.bindingPath); ok {
-				gw.mu.Lock()
-				gw.projects[rt.rootDir] = updated
-				gw.mu.Unlock()
+		gw.mu.Lock()
+		existing, exists := gw.projects[root]
+		_, wasDegraded := gw.degraded[root]
+		gw.mu.Unlock()
+		if exists && existing.bindingModUnix == mod {
+			continue
+		}
+		if rt, ok := gw.loadProjectRuntime(root, bindingPath); ok {
+			gw.mu.Lock()
+			gw.projects[root] = rt
+			delete(gw.degraded, root)
+			gw.mu.Unlock()
+			if wasDegraded {
+				fmt.Fprintf(os.Stderr, "[mb test watch global] project recovered: %s (pool=%s dir=%s)\n", root, rt.primary.pool, rt.primary.relDir)
 			}
+		} else {
+			gw.markDegraded(root, "invalid_binding")
 		}
 	}
+
+	gw.syncNotifierDirs()
 }
 
 func (gw *globalTestWatcher) loadProjectRuntime(rootDir, bindingPath string) (*watchedProjectRuntime, bool) {
@@ -443,10 +494,11 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 	for k, v := range gw.active {
 		activeCopy[k] = v
 	}
-	projs := make([]GlobalWatchedProject, 0, len(gw.projects))
+	projs := make([]GlobalWatchedProject, 0, len(gw.projects)+len(gw.degraded))
 	for _, rt := range gw.projects {
 		item := GlobalWatchedProject{
 			RootDir: rt.rootDir,
+			Status:  "active",
 			Pool:    rt.primary.pool,
 			Dir:     rt.primary.relDir,
 			TestDir: rt.primary.testDir,
@@ -457,13 +509,26 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 		}
 		projs = append(projs, item)
 	}
+	for root, reason := range gw.degraded {
+		projs = append(projs, GlobalWatchedProject{
+			RootDir:        root,
+			Status:         "degraded",
+			DegradedReason: reason,
+		})
+	}
 	sort.Slice(projs, func(i, j int) bool { return projs[i].RootDir < projs[j].RootDir })
+	effScan := gw.effectiveScanMs
+	if effScan <= 0 {
+		effScan = gw.scanMs
+	}
 	return GlobalWatchState{
 		PID:             os.Getpid(),
 		Version:         version.Version,
 		ReportFormat:    watchReportFormatNotice,
 		Mode:            "global",
+		Inotify:         gw.useInotify,
 		ScanMs:          gw.scanMs,
+		EffectiveScanMs: effScan,
 		StartedAtUnixMs: gw.startedAtUnixMs,
 		HeartbeatUnixMs: time.Now().UnixMilli(),
 		Draining:        gw.draining,
@@ -476,29 +541,74 @@ func (gw *globalTestWatcher) flushState() {
 	_ = writeGlobalWatchStateAtomic(gw.cfgDir, gw.snapshotState())
 }
 
-func (gw *globalTestWatcher) scanOnce(ctx context.Context) {
-	gw.syncRegistry()
+func (gw *globalTestWatcher) scanOnce(ctx context.Context) bool {
 	gw.mu.Lock()
 	rts := make([]*watchedProjectRuntime, 0, len(gw.projects))
 	for _, rt := range gw.projects {
 		rts = append(rts, rt)
 	}
 	gw.mu.Unlock()
+	hasPending := false
 	for _, rt := range rts {
-		gw.scanChannel(ctx, rt.primary)
+		if gw.scanChannel(ctx, rt.primary) {
+			hasPending = true
+		}
 		if rt.companion != nil {
-			gw.scanChannel(ctx, rt.companion)
+			if gw.scanChannel(ctx, rt.companion) {
+				hasPending = true
+			}
 		}
 	}
+	return hasPending
 }
 
-func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel) {
+func (gw *globalTestWatcher) scanDirEvent(ctx context.Context, dir string) bool {
+	if dir == "" {
+		gw.syncNotifierDirs()
+		return gw.scanOnce(ctx)
+	}
+	clean := filepath.Clean(dir)
+	gw.mu.Lock()
+	var matched []*watchedChannel
+	parentHit := false
+	for _, rt := range gw.projects {
+		for _, ch := range []*watchedChannel{rt.primary, rt.companion} {
+			if ch == nil {
+				continue
+			}
+			chDir := filepath.Clean(ch.testDir)
+			if chDir == clean {
+				matched = append(matched, ch)
+			} else if filepath.Dir(chDir) == clean {
+				matched = append(matched, ch)
+				parentHit = true
+			}
+		}
+	}
+	gw.mu.Unlock()
+	if parentHit {
+		gw.syncNotifierDirs()
+	}
+	if len(matched) == 0 {
+		return gw.scanOnce(ctx)
+	}
+	hasPending := false
+	for _, ch := range matched {
+		if gw.scanChannel(ctx, ch) {
+			hasPending = true
+		}
+	}
+	return hasPending
+}
+
+func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel) bool {
 	entries, err := os.ReadDir(ch.testDir)
 	if err != nil {
-		return
+		return false
 	}
 	present := make(map[string]struct{}, len(entries))
 	reportsDir := filepath.Join(ch.testDir, testReportsSubdir)
+	hasPending := false
 
 	for _, ent := range entries {
 		if ent.IsDir() {
@@ -521,7 +631,11 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 		prev, ok := ch.seen[name]
 		modUnix := info.ModTime().UnixNano()
 		if !ok || prev.size != info.Size() || prev.modUnix != modUnix {
-			ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false}
+			ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false, done: false}
+			hasPending = true
+			continue
+		}
+		if prev.done {
 			continue
 		}
 		if !prev.stable {
@@ -538,14 +652,22 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 		shaHex := hex.EncodeToString(sum[:])
 		jobID := computeTestJobID(name, shaHex)
 		if _, _, ok := readCompletedReport(reportsDir, jobID, shaHex); ok {
+			prev.done = true
+			ch.seen[name] = prev
 			continue
 		}
 		reportPath := filepath.Join(reportsDir, jobID+".log")
 
 		activeKey := ch.keyPrefix + jobID
 		gw.mu.Lock()
-		if _, running := gw.active[activeKey]; running || ch.completed[jobID] {
+		if _, running := gw.active[activeKey]; running {
 			gw.mu.Unlock()
+			continue
+		}
+		if ch.completed[jobID] {
+			gw.mu.Unlock()
+			prev.done = true
+			ch.seen[name] = prev
 			continue
 		}
 		if rr, hasRetry := ch.retries[jobID]; hasRetry {
@@ -572,6 +694,7 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 			delete(ch.seen, name)
 		}
 	}
+	return hasPending
 }
 
 func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChannel, activeKey, jobID, filename, shaHex string, content []byte, reportPath string) {
@@ -655,10 +778,40 @@ func (gw *globalTestWatcher) isDraining() bool {
 	return gw.draining
 }
 
+func (gw *globalTestWatcher) computeEffectiveScanMs() int {
+	base := gw.scanMs
+	if base < minWatchScanMs {
+		base = defaultWatchScanMs
+	}
+	if gw.useInotify {
+		// Inotify handles instant wakeups (<5ms); fallback sweep runs at low frequency to keep idle CPU <1%.
+		if base < 1500 {
+			return 1500
+		}
+		return base
+	}
+	// Adaptive floor when polling many projects without inotify.
+	if len(gw.registeredRoots) >= 4 && base < 100 {
+		return 100
+	}
+	return base
+}
+
 func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 	gw.startedAtUnixMs = time.Now().UnixMilli()
 	gw.lastActive = time.Now()
+	if gw.degraded == nil {
+		gw.degraded = make(map[string]string)
+	}
+	gw.notifier, gw.useInotify = newDirNotifier()
+	defer func() {
+		if gw.notifier != nil {
+			gw.notifier.Close()
+		}
+	}()
+
 	gw.syncRegistry()
+	gw.effectiveScanMs = gw.computeEffectiveScanMs()
 	gw.flushState()
 	defer func() {
 		gw.wg.Wait()
@@ -667,12 +820,33 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 		}
 	}()
 
-	scanTicker := time.NewTicker(time.Duration(gw.scanMs) * time.Millisecond)
+	scanTicker := time.NewTicker(time.Duration(gw.effectiveScanMs) * time.Millisecond)
 	defer scanTicker.Stop()
 	hbTicker := time.NewTicker(time.Duration(gw.heartbeatMs) * time.Millisecond)
 	defer hbTicker.Stop()
 
-	gw.scanOnce(ctx)
+	pendingTimer := time.NewTimer(time.Hour)
+	pendingTimer.Stop()
+	defer pendingTimer.Stop()
+	armPending := func(hasPending bool) {
+		if !hasPending {
+			return
+		}
+		if !pendingTimer.Stop() {
+			select {
+			case <-pendingTimer.C:
+			default:
+			}
+		}
+		pendingTimer.Reset(25 * time.Millisecond)
+	}
+
+	armPending(gw.scanOnce(ctx))
+
+	var notifyCh <-chan string
+	if gw.notifier != nil {
+		notifyCh = gw.notifier.Events()
+	}
 
 	for {
 		select {
@@ -682,6 +856,22 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 			if gw.beginDrain("SIGHUP") {
 				return true
 			}
+		case evDir := <-notifyCh:
+			if gw.isDraining() {
+				if gw.activeCount() == 0 {
+					return true
+				}
+				continue
+			}
+			armPending(gw.scanDirEvent(ctx, evDir))
+		case <-pendingTimer.C:
+			if gw.isDraining() {
+				if gw.activeCount() == 0 {
+					return true
+				}
+				continue
+			}
+			armPending(gw.scanOnce(ctx))
 		case <-scanTicker.C:
 			if gw.isDraining() {
 				if gw.activeCount() == 0 {
@@ -689,11 +879,18 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 				}
 				continue
 			}
-			gw.scanOnce(ctx)
+			armPending(gw.scanOnce(ctx))
 		case <-hbTicker.C:
-			if !gw.isDraining() && gw.binWatcher != nil && gw.binWatcher.Check() {
-				if gw.beginDrain("binary_updated") {
-					return true
+			if !gw.isDraining() {
+				gw.syncRegistry()
+				if nextScan := gw.computeEffectiveScanMs(); nextScan != gw.effectiveScanMs {
+					gw.effectiveScanMs = nextScan
+					scanTicker.Reset(time.Duration(nextScan) * time.Millisecond)
+				}
+				if gw.binWatcher != nil && gw.binWatcher.Check() {
+					if gw.beginDrain("binary_updated") {
+						return true
+					}
 				}
 			}
 			gw.flushState()

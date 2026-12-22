@@ -26,7 +26,7 @@ import (
 const (
 	watchStateFilename      = "_state.json"
 	watchReportFormatNotice = ".reports/<job_id>.log (MB_JOB_START..MB_JOB_END; incremental view_file(StartLine=...); companion tests/local=local; legacy .json compat)"
-	defaultWatchScanMs      = 20
+	defaultWatchScanMs      = 150
 	minWatchScanMs          = 10
 	maxWatchScanMs          = 2000
 	defaultWatchHeartbeatMs = 1000
@@ -113,6 +113,7 @@ type fileStabilityEntry struct {
 	size    int64
 	modUnix int64
 	stable  bool
+	done    bool
 }
 
 type retryRecord struct {
@@ -196,7 +197,10 @@ func (tw *testWatcher) scanOnce(ctx context.Context) {
 		prev, ok := tw.seen[name]
 		modUnix := info.ModTime().UnixNano()
 		if !ok || prev.size != info.Size() || prev.modUnix != modUnix {
-			tw.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false}
+			tw.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false, done: false}
+			continue
+		}
+		if prev.done {
 			continue
 		}
 		if !prev.stable {
@@ -214,6 +218,8 @@ func (tw *testWatcher) scanOnce(ctx context.Context) {
 		jobID := computeTestJobID(name, shaHex)
 		// Already has a matching completed report (.log or legacy .json)?
 		if _, _, ok := readCompletedReport(reportsDir, jobID, shaHex); ok {
+			prev.done = true
+			tw.seen[name] = prev
 			continue
 		}
 		reportPath := filepath.Join(reportsDir, jobID+".log")
@@ -356,6 +362,7 @@ func cmdTestWatch(args []string) {
 	idle := fs.Duration("idle", defaultWatchIdle, "Auto-exit after idle duration (default 15m; 0 = run until stopped)")
 	daemon := fs.Bool("daemon", false, "Detach into background (Setsid) and return immediately once state file is live")
 	restart := fs.Bool("restart", false, "Gracefully reload the running global watcher (drains active jobs; starts one if not running)")
+	statusFlag := fs.Bool("status", false, "Print current global watcher status, channels, and active/degraded projects")
 	keyHex := fs.String("key", "", "Optional explicit 64-hex queue key")
 	relayURL := fs.String("relay", "", "Override relay URL (single endpoint)")
 	token := fs.String("token", "", "Override MB_INGRESS_TOKEN")
@@ -374,6 +381,10 @@ func cmdTestWatch(args []string) {
 		*heartbeatMs = 5000
 	}
 
+	if *statusFlag {
+		cmdTestWatchStatus()
+		return
+	}
 	if !*single && strings.TrimSpace(*bindingFile) == "" {
 		cmdTestWatchGlobal(*scanMs, *heartbeatMs, *timeoutSec, *weight, *idle, *daemon, *restart, *keyHex, *relayURL, *token)
 		return
@@ -842,4 +853,78 @@ func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle
 			os.Exit(1)
 		}
 	}
+}
+
+func cmdTestWatchStatus() {
+	cfgDir, err := resolveWatchConfigDir()
+	if err != nil {
+		fatal(err)
+	}
+	st, rErr := readGlobalWatchState(cfgDir)
+	nowMs := time.Now().UnixMilli()
+	running := rErr == nil && isGlobalWatchStateFresh(st, nowMs)
+	if !running {
+		roots, _ := loadWatchRegistry(cfgDir)
+		projs := make([]GlobalWatchedProject, 0, len(roots))
+		for _, root := range roots {
+			bp := filepath.Join(root, defaultTestBindingFile)
+			if b, _, _, bErr := loadTestBinding(bp); bErr == nil {
+				item := GlobalWatchedProject{
+					RootDir: root,
+					Status:  "stopped",
+					Pool:    b.Pool,
+					Dir:     b.Dir,
+					TestDir: resolveTestDir(root, b.Dir),
+				}
+				if compRel, compAbs := resolveCompanionLocalDir(root, item.TestDir, b.Pool, b.LocalDir); compAbs != "" {
+					item.LocalDir = compRel
+					item.LocalTestDir = compAbs
+				}
+				projs = append(projs, item)
+			} else {
+				projs = append(projs, GlobalWatchedProject{
+					RootDir:        root,
+					Status:         "degraded",
+					DegradedReason: diagnoseMissingBinding(root, bp),
+				})
+			}
+		}
+		printJSON(map[string]any{
+			"ok":            true,
+			"running":       false,
+			"mode":          "global",
+			"state_file":    globalWatchStatePath(cfgDir),
+			"registry_file": watchRegistryPath(cfgDir),
+			"projects":      projs,
+		})
+		return
+	}
+	activeCount, degradedCount := 0, 0
+	for _, p := range st.Projects {
+		if p.Status == "degraded" {
+			degradedCount++
+		} else {
+			activeCount++
+		}
+	}
+	printJSON(map[string]any{
+		"ok":                 true,
+		"running":            true,
+		"mode":               st.Mode,
+		"pid":                st.PID,
+		"version":            st.Version,
+		"inotify":            st.Inotify,
+		"scan_ms":            st.ScanMs,
+		"effective_scan_ms":  st.EffectiveScanMs,
+		"draining":           st.Draining,
+		"started_at_unix_ms": st.StartedAtUnixMs,
+		"heartbeat_unix_ms":  st.HeartbeatUnixMs,
+		"active_jobs":        len(st.Active),
+		"active_projects":    activeCount,
+		"degraded_projects":  degradedCount,
+		"state_file":         globalWatchStatePath(cfgDir),
+		"registry_file":      watchRegistryPath(cfgDir),
+		"projects":           st.Projects,
+		"active":             st.Active,
+	})
 }
