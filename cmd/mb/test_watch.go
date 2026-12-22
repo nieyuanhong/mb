@@ -880,6 +880,15 @@ func cmdTestWatchStatus() {
 					item.LocalDir = compRel
 					item.LocalTestDir = compAbs
 				}
+				if len(b.Channels) > 0 {
+					for chDir, chPool := range b.Channels {
+						item.ExtraChannels = append(item.ExtraChannels, GlobalWatchedChannel{
+							Pool:    chPool,
+							Dir:     filepath.ToSlash(filepath.Clean(chDir)),
+							TestDir: resolveTestDir(root, chDir),
+						})
+					}
+				}
 				projs = append(projs, item)
 			} else {
 				projs = append(projs, GlobalWatchedProject{

@@ -32,16 +32,24 @@ type WatchRegistry struct {
 	Projects []string `json:"projects"`
 }
 
+// GlobalWatchedChannel describes an additional per-device channel configured on a project.
+type GlobalWatchedChannel struct {
+	Pool    string `json:"pool"`
+	Dir     string `json:"dir"`
+	TestDir string `json:"test_dir"`
+}
+
 // GlobalWatchedProject summarizes one project actively monitored by the global watcher.
 type GlobalWatchedProject struct {
-	RootDir        string `json:"root_dir"`
-	Status         string `json:"status,omitempty"`
-	DegradedReason string `json:"degraded_reason,omitempty"`
-	Pool           string `json:"pool,omitempty"`
-	Dir            string `json:"dir,omitempty"`
-	TestDir        string `json:"test_dir,omitempty"`
-	LocalDir       string `json:"local_dir,omitempty"`
-	LocalTestDir   string `json:"local_test_dir,omitempty"`
+	RootDir        string                 `json:"root_dir"`
+	Status         string                 `json:"status,omitempty"`
+	DegradedReason string                 `json:"degraded_reason,omitempty"`
+	Pool           string                 `json:"pool,omitempty"`
+	Dir            string                 `json:"dir,omitempty"`
+	TestDir        string                 `json:"test_dir,omitempty"`
+	LocalDir       string                 `json:"local_dir,omitempty"`
+	LocalTestDir   string                 `json:"local_test_dir,omitempty"`
+	ExtraChannels  []GlobalWatchedChannel `json:"extra_channels,omitempty"`
 }
 
 // GlobalWatchState is persisted atomically to ~/.config/mb/watch-state.json,
@@ -196,6 +204,11 @@ func isGlobalWatchingDir(st *GlobalWatchState, testDir string) bool {
 		if matchDir(p.TestDir) || matchDir(p.LocalTestDir) {
 			return true
 		}
+		for _, ec := range p.ExtraChannels {
+			if matchDir(ec.TestDir) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -258,7 +271,20 @@ type watchedProjectRuntime struct {
 	bindingModUnix int64
 	binding        TestBinding
 	primary        *watchedChannel
-	companion      *watchedChannel // optional parallel local channel (tests/local) for remote-bound projects
+	companion      *watchedChannel   // optional parallel local channel (tests/local) for remote-bound projects
+	extras         []*watchedChannel // optional extra per-device channels (e.g. tests/plyfs-lab -> plyfs-lab)
+}
+
+func (rt *watchedProjectRuntime) allChannels() []*watchedChannel {
+	out := make([]*watchedChannel, 0, 2+len(rt.extras))
+	if rt.primary != nil {
+		out = append(out, rt.primary)
+	}
+	if rt.companion != nil {
+		out = append(out, rt.companion)
+	}
+	out = append(out, rt.extras...)
+	return out
 }
 
 type globalDispatchFactory func(rootDir string, b TestBinding, effTimeout int) (testDispatchFunc, error)
@@ -321,11 +347,8 @@ func (gw *globalTestWatcher) syncNotifierDirs() {
 	gw.mu.Lock()
 	dirs := make([]string, 0, len(gw.projects)*2)
 	for _, rt := range gw.projects {
-		if rt.primary != nil {
-			dirs = append(dirs, rt.primary.testDir)
-		}
-		if rt.companion != nil {
-			dirs = append(dirs, rt.companion.testDir)
+		for _, ch := range rt.allChannels() {
+			dirs = append(dirs, ch.testDir)
 		}
 	}
 	gw.mu.Unlock()
@@ -477,6 +500,57 @@ func (gw *globalTestWatcher) loadProjectRuntime(rootDir, bindingPath string) (*w
 		}
 	}
 
+	var extras []*watchedChannel
+	if len(b.Channels) > 0 {
+		seenDirs := map[string]struct{}{
+			filepath.Clean(primary.testDir): {},
+		}
+		if companion != nil {
+			seenDirs[filepath.Clean(companion.testDir)] = struct{}{}
+		}
+		chKeys := make([]string, 0, len(b.Channels))
+		for k := range b.Channels {
+			chKeys = append(chKeys, k)
+		}
+		sort.Strings(chKeys)
+		for _, relDir := range chKeys {
+			chPool := strings.TrimSpace(b.Channels[relDir])
+			relClean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(relDir)))
+			if chPool == "" || relClean == "" || relClean == "." {
+				continue
+			}
+			chAbs := resolveTestDir(rootDir, relClean)
+			if _, dup := seenDirs[filepath.Clean(chAbs)]; dup {
+				continue
+			}
+			chTimeout := clampTestTimeout(chPool, effTimeout)
+			chBinding := TestBinding{
+				Pool:           chPool,
+				Dir:            relClean,
+				DefaultTimeout: chTimeout,
+				DefaultWeight:  effWeight,
+			}
+			chDispatch, chErr := gw.dispatchFactory(rootDir, chBinding, chTimeout)
+			if chErr != nil {
+				continue
+			}
+			seenDirs[filepath.Clean(chAbs)] = struct{}{}
+			chLabel := filepath.Base(relClean)
+			extras = append(extras, &watchedChannel{
+				pool:       chPool,
+				relDir:     relClean,
+				testDir:    chAbs,
+				effTimeout: chTimeout,
+				effWeight:  effWeight,
+				keyPrefix:  filepath.Base(rootDir) + "/" + chLabel + "/",
+				dispatchFn: chDispatch,
+				seen:       make(map[string]fileStabilityEntry),
+				completed:  make(map[string]bool),
+				retries:    make(map[string]retryRecord),
+			})
+		}
+	}
+
 	return &watchedProjectRuntime{
 		rootDir:        rootDir,
 		bindingPath:    bindingPath,
@@ -484,6 +558,7 @@ func (gw *globalTestWatcher) loadProjectRuntime(rootDir, bindingPath string) (*w
 		binding:        b,
 		primary:        primary,
 		companion:      companion,
+		extras:         extras,
 	}, true
 }
 
@@ -506,6 +581,16 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 		if rt.companion != nil {
 			item.LocalDir = rt.companion.relDir
 			item.LocalTestDir = rt.companion.testDir
+		}
+		if len(rt.extras) > 0 {
+			item.ExtraChannels = make([]GlobalWatchedChannel, 0, len(rt.extras))
+			for _, ex := range rt.extras {
+				item.ExtraChannels = append(item.ExtraChannels, GlobalWatchedChannel{
+					Pool:    ex.pool,
+					Dir:     ex.relDir,
+					TestDir: ex.testDir,
+				})
+			}
 		}
 		projs = append(projs, item)
 	}
@@ -550,11 +635,8 @@ func (gw *globalTestWatcher) scanOnce(ctx context.Context) bool {
 	gw.mu.Unlock()
 	hasPending := false
 	for _, rt := range rts {
-		if gw.scanChannel(ctx, rt.primary) {
-			hasPending = true
-		}
-		if rt.companion != nil {
-			if gw.scanChannel(ctx, rt.companion) {
+		for _, ch := range rt.allChannels() {
+			if gw.scanChannel(ctx, ch) {
 				hasPending = true
 			}
 		}
@@ -572,10 +654,7 @@ func (gw *globalTestWatcher) scanDirEvent(ctx context.Context, dir string) bool 
 	var matched []*watchedChannel
 	parentHit := false
 	for _, rt := range gw.projects {
-		for _, ch := range []*watchedChannel{rt.primary, rt.companion} {
-			if ch == nil {
-				continue
-			}
+		for _, ch := range rt.allChannels() {
 			chDir := filepath.Clean(ch.testDir)
 			if chDir == clean {
 				matched = append(matched, ch)
@@ -784,9 +863,10 @@ func (gw *globalTestWatcher) computeEffectiveScanMs() int {
 		base = defaultWatchScanMs
 	}
 	if gw.useInotify {
-		// Inotify handles instant wakeups (<5ms); fallback sweep runs at low frequency to keep idle CPU <1%.
-		if base < 1500 {
-			return 1500
+		// Inotify handles instant wakeups (<5ms); with done-file caching, a 250ms fallback sweep
+		// keeps idle CPU <0.5% while capping worst-case FUSE missed-event latency to 250ms.
+		if base < 250 {
+			return 250
 		}
 		return base
 	}
