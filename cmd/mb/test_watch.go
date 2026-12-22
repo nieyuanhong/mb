@@ -25,7 +25,7 @@ import (
 
 const (
 	watchStateFilename      = "_state.json"
-	watchReportFormatNotice = ".reports/<job_id>.log (MB_JOB_START..MB_JOB_END; incremental view_file(StartLine=...); companion tests/local=local; legacy .json compat)"
+	watchReportFormatNotice = ".reports/<name>.log -> <job_id>.log (MB_JOB_START..MB_JOB_END; incremental view_file(StartLine=...); companion tests/local=local; legacy .json compat)"
 	defaultWatchScanMs      = 150
 	minWatchScanMs          = 10
 	maxWatchScanMs          = 2000

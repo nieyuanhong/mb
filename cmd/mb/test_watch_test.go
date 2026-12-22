@@ -987,3 +987,117 @@ func TestGlobalWatcherMultiDeviceChannels(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestRunLocalTestScriptSanitizesGHToken(t *testing.T) {
+	t.Setenv("GH_TOKEN", "ghp_should_be_stripped")
+	t.Setenv("GITHUB_TOKEN", "ghp_should_also_be_stripped")
+	t.Setenv("MB_KEEP_ENV_CHECK", "kept_ok")
+
+	filename := "env_check.sh"
+	script := []byte("printf 'GH=%s|GITHUB=%s|KEEP=%s\n' \"$GH_TOKEN\" \"$GITHUB_TOKEN\" \"$MB_KEEP_ENV_CHECK\"\n")
+	if runtime.GOOS == "windows" {
+		filename = "env_check.py"
+		script = []byte("import os\nprint(f'GH={os.environ.get(\"GH_TOKEN\", \"\")}|GITHUB={os.environ.get(\"GITHUB_TOKEN\", \"\")}|KEEP={os.environ.get(\"MB_KEEP_ENV_CHECK\", \"\")}')\n")
+	}
+	sum := sha256.Sum256(script)
+	shaHex := hex.EncodeToString(sum[:])
+
+	resp := runLocalTestScript(context.Background(), t.TempDir(), protocol.TestRunRequest{
+		JobID:      computeTestJobID(filename, shaHex),
+		Filename:   filename,
+		ContentB64: base64.StdEncoding.EncodeToString(script),
+		SHA256:     shaHex,
+		Timeout:    15,
+	})
+	if !resp.OK || resp.ExitCode != 0 {
+		t.Fatalf("expected ok, got %+v", resp)
+	}
+	if !strings.Contains(resp.Output, "GH=|GITHUB=|KEEP=kept_ok") {
+		t.Fatalf("expected GH_TOKEN/GITHUB_TOKEN stripped and MB_KEEP_ENV_CHECK preserved, got %q", resp.Output)
+	}
+}
+
+func TestReportLatestLogSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks may require elevated privileges on Windows")
+	}
+	tmp := t.TempDir()
+	reportsDir := filepath.Join(tmp, ".reports")
+	filename := "flow_merge.sh"
+
+	// Run 1 via runLocalTestScriptStream
+	script1 := []byte("echo RUN_ONE\n")
+	sum1 := sha256.Sum256(script1)
+	sha1 := hex.EncodeToString(sum1[:])
+	job1 := computeTestJobID(filename, sha1)
+	log1 := filepath.Join(reportsDir, job1+".log")
+	resp1 := runLocalTestScriptStream(context.Background(), tmp, protocol.TestRunRequest{
+		JobID:      job1,
+		Filename:   filename,
+		ContentB64: base64.StdEncoding.EncodeToString(script1),
+		SHA256:     sha1,
+		Timeout:    15,
+	}, log1)
+	if !resp1.OK {
+		t.Fatalf("run 1 failed: %+v", resp1)
+	}
+
+	linkPath := filepath.Join(reportsDir, "flow_merge.log")
+	gotTarget, err := os.Readlink(linkPath)
+	if err != nil {
+		t.Fatalf("expected symlink at %s: %v", linkPath, err)
+	}
+	if gotTarget != filepath.Base(log1) {
+		t.Fatalf("run 1 symlink target = %q, want %q", gotTarget, filepath.Base(log1))
+	}
+
+	// Run 2 with modified content (new hash) must atomically repoint symlink
+	script2 := []byte("echo RUN_TWO\n")
+	sum2 := sha256.Sum256(script2)
+	sha2 := hex.EncodeToString(sum2[:])
+	job2 := computeTestJobID(filename, sha2)
+	log2 := filepath.Join(reportsDir, job2+".log")
+	resp2 := runLocalTestScriptStream(context.Background(), tmp, protocol.TestRunRequest{
+		JobID:      job2,
+		Filename:   filename,
+		ContentB64: base64.StdEncoding.EncodeToString(script2),
+		SHA256:     sha2,
+		Timeout:    15,
+	}, log2)
+	if !resp2.OK {
+		t.Fatalf("run 2 failed: %+v", resp2)
+	}
+
+	gotTarget, err = os.Readlink(linkPath)
+	if err != nil {
+		t.Fatalf("expected updated symlink at %s: %v", linkPath, err)
+	}
+	if gotTarget != filepath.Base(log2) {
+		t.Fatalf("run 2 symlink target = %q, want %q", gotTarget, filepath.Base(log2))
+	}
+	rawViaLink, err := os.ReadFile(linkPath)
+	if err != nil || !strings.Contains(string(rawViaLink), "RUN_TWO") || !strings.Contains(string(rawViaLink), logEndPrefix) {
+		t.Fatalf("expected RUN_TWO + MB_JOB_END via symlink, err=%v raw=%q", err, string(rawViaLink))
+	}
+
+	// Remote writeLogStartHeader + writeLogReportAtomic path for a distinct script must not collide
+	remoteJob := computeTestJobID("other_job.sh", "abcdef1234567890")
+	remoteLog := filepath.Join(reportsDir, remoteJob+".log")
+	if err := writeLogStartHeader(remoteLog, remoteJob, "other_job.sh", "abcdef1234567890", "linux", 100); err != nil {
+		t.Fatalf("writeLogStartHeader: %v", err)
+	}
+	otherLink := filepath.Join(reportsDir, "other_job.log")
+	if tgt, err := os.Readlink(otherLink); err != nil || tgt != filepath.Base(remoteLog) {
+		t.Fatalf("remote header symlink = %q (err=%v), want %q", tgt, err, filepath.Base(remoteLog))
+	}
+	if err := writeLogReportAtomic(remoteLog, "linux", protocol.TestRunResponse{
+		OK: true, JobID: remoteJob, Node: "ii", Filename: "other_job.sh", SHA256: "abcdef1234567890",
+		Status: "ok", ExitCode: 0, Output: "REMOTE_OK\n",
+	}); err != nil {
+		t.Fatalf("writeLogReportAtomic: %v", err)
+	}
+	// Original flow_merge.log must remain untouched
+	if tgt, err := os.Readlink(linkPath); err != nil || tgt != filepath.Base(log2) {
+		t.Fatalf("flow_merge.log clobbered: %q (err=%v)", tgt, err)
+	}
+}
