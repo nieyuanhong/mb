@@ -34,12 +34,13 @@ var (
 // TestBinding persists the one-time project-to-pool binding so the LLM never
 // specifies target devices when dropping scripts into tests/rightnow/.
 type TestBinding struct {
-	Pool           string `json:"pool"`
-	Dir            string `json:"dir"`
-	LocalDir       string `json:"local_dir,omitempty"`
-	DefaultTimeout int    `json:"default_timeout,omitempty"`
-	DefaultWeight  string `json:"default_weight,omitempty"`
-	BoundAt        string `json:"bound_at,omitempty"`
+	Pool           string            `json:"pool"`
+	Dir            string            `json:"dir"`
+	LocalDir       string            `json:"local_dir,omitempty"`
+	Channels       map[string]string `json:"channels,omitempty"`
+	DefaultTimeout int               `json:"default_timeout,omitempty"`
+	DefaultWeight  string            `json:"default_weight,omitempty"`
+	BoundAt        string            `json:"bound_at,omitempty"`
 }
 
 type localTestScript struct {
@@ -58,9 +59,9 @@ func testUsage() {
 	fmt.Fprintf(os.Stderr, `mb test - Decoupled Producer-Consumer Temporary Test Channel
 
 Usage:
-  mb test bind   -pool <queue|local> [-dir tests/rightnow] [-timeout 60] [-weight normal] [-no-ping]
-                 Bind current project to a consumer pool (writes .mb-test-binding.json once)
-  mb test watch  [-daemon] [-single] [-scan-ms 20] [-timeout 60] [-weight normal] [-idle 15m]
+  mb test bind   -pool <queue|local> [-dir tests/rightnow] [-add-channel <node|dir=pool>] [-remove-channel <dir|pool>] [-timeout 60] [-weight normal] [-no-ping]
+                 Bind current project to a default pool and optional extra device channels (writes .mb-test-binding.json)
+  mb test watch  [-daemon] [-status] [-restart] [-single] [-scan-ms 150] [-timeout 60] [-weight normal] [-idle 15m]
                  Global single-daemon watcher for all bound projects (auto-registered via bind), or -single for current project only
   mb test wait   [-timeout 60] [-weight normal] [-force] [-json]
                  Idempotently reconcile tests/rightnow/ -> bound pool and write .reports/<job_id>.log (never pass script filenames)
@@ -256,10 +257,35 @@ func writeReportAtomic(reportPath string, resp protocol.TestRunResponse) error {
 	return os.Rename(tmp, reportPath)
 }
 
+func parseChannelSpec(spec string) (string, string, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return "", "", fmt.Errorf("empty channel spec")
+	}
+	if idx := strings.Index(spec, "="); idx > 0 {
+		dir := filepath.ToSlash(filepath.Clean(strings.TrimSpace(spec[:idx])))
+		pool := strings.TrimSpace(spec[idx+1:])
+		if dir == "" || dir == "." || pool == "" {
+			return "", "", fmt.Errorf("invalid channel spec %q (expected dir=pool)", spec)
+		}
+		return dir, pool, nil
+	}
+	// Bare device/pool name (e.g. "plyfs-lab" or "pool:windows-sandbox") -> "tests/<name>".
+	label := strings.TrimPrefix(spec, "pool:")
+	label = nonSafeJobIDChars.ReplaceAllString(label, "-")
+	label = strings.Trim(label, "-.")
+	if label == "" {
+		return "", "", fmt.Errorf("invalid channel name %q", spec)
+	}
+	return "tests/" + label, spec, nil
+}
+
 func cmdTestBind(args []string) {
 	fs := flag.NewFlagSet("test bind", flag.ExitOnError)
 	pool := fs.String("pool", "", "Target consumer pool or node queue (e.g. pool:windows-sandbox)")
 	dir := fs.String("dir", defaultTestDir, "Project-local temporary test script directory")
+	addChannel := fs.String("add-channel", "", "Add an extra device channel (<node> -> tests/<node>, or <dir>=<pool>)")
+	removeChannel := fs.String("remove-channel", "", "Remove an extra device channel by dir or pool name")
 	timeoutSec := fs.Int("timeout", 60, "Default per-script timeout seconds (1..120)")
 	weight := fs.String("weight", "normal", "Default task weight (light|normal|heavy)")
 	bindingFile := fs.String("file", defaultTestBindingFile, "Binding file path")
@@ -269,24 +295,55 @@ func cmdTestBind(args []string) {
 	token := fs.String("token", "", "Override MB_INGRESS_TOKEN")
 	_ = fs.Parse(args)
 
-	targetPool := strings.TrimSpace(*pool)
-	if targetPool == "" {
-		fatal(fmt.Errorf("usage: mb test bind -pool <queue> [-dir tests/rightnow]"))
+	var b TestBinding
+	if existing, _, _, bErr := loadTestBinding(*bindingFile); bErr == nil {
+		b = existing
 	}
-	if *timeoutSec < 1 {
-		*timeoutSec = 1
-	}
-	*timeoutSec = clampTestTimeout(targetPool, *timeoutSec)
 
-	b := TestBinding{
-		Pool:           targetPool,
-		Dir:            strings.TrimSpace(*dir),
-		DefaultTimeout: *timeoutSec,
-		DefaultWeight:  strings.TrimSpace(*weight),
-		BoundAt:        time.Now().UTC().Format(time.RFC3339),
+	targetPool := strings.TrimSpace(*pool)
+	if targetPool == "" && strings.TrimSpace(*addChannel) == "" && strings.TrimSpace(*removeChannel) == "" {
+		fatal(fmt.Errorf("usage: mb test bind -pool <queue> [-dir tests/rightnow] [-add-channel <node|dir=pool>]"))
 	}
-	if b.Dir == "" {
-		b.Dir = defaultTestDir
+	if targetPool != "" {
+		if *timeoutSec < 1 {
+			*timeoutSec = 1
+		}
+		*timeoutSec = clampTestTimeout(targetPool, *timeoutSec)
+		b.Pool = targetPool
+		b.Dir = strings.TrimSpace(*dir)
+		if b.Dir == "" {
+			b.Dir = defaultTestDir
+		}
+		b.DefaultTimeout = *timeoutSec
+		b.DefaultWeight = strings.TrimSpace(*weight)
+		b.BoundAt = time.Now().UTC().Format(time.RFC3339)
+	} else {
+		if b.Pool == "" {
+			fatal(fmt.Errorf("no existing %s found; specify -pool <queue> first", *bindingFile))
+		}
+		targetPool = b.Pool
+	}
+
+	if rm := strings.TrimSpace(*removeChannel); rm != "" && len(b.Channels) > 0 {
+		rmClean := filepath.ToSlash(filepath.Clean(rm))
+		for k, v := range b.Channels {
+			if filepath.ToSlash(filepath.Clean(k)) == rmClean || strings.TrimSpace(v) == rm {
+				delete(b.Channels, k)
+			}
+		}
+		if len(b.Channels) == 0 {
+			b.Channels = nil
+		}
+	}
+	if add := strings.TrimSpace(*addChannel); add != "" {
+		chDir, chPool, err := parseChannelSpec(add)
+		if err != nil {
+			fatal(err)
+		}
+		if b.Channels == nil {
+			b.Channels = make(map[string]string)
+		}
+		b.Channels[chDir] = chPool
 	}
 
 	raw, err := json.MarshalIndent(b, "", "  ")
@@ -302,6 +359,12 @@ func cmdTestBind(args []string) {
 	testDir := resolveTestDir(rootDir, b.Dir)
 	if err := os.MkdirAll(filepath.Join(testDir, testReportsSubdir), 0755); err != nil {
 		fatal(fmt.Errorf("create %s: %w", testDir, err))
+	}
+	for chDir := range b.Channels {
+		absCh := resolveTestDir(rootDir, chDir)
+		if err := os.MkdirAll(filepath.Join(absCh, testReportsSubdir), 0755); err != nil {
+			fatal(fmt.Errorf("create %s: %w", absCh, err))
+		}
 	}
 
 	out := map[string]any{

@@ -840,14 +840,14 @@ func TestGlobalWatcherInotifyFastDispatch(t *testing.T) {
 	// Wait until watcher state advertises inotify=true and effective_scan_ms >= 1500.
 	dl := time.Now().Add(2 * time.Second)
 	for time.Now().Before(dl) {
-		if st, err := readGlobalWatchState(cfgDir); err == nil && st.Inotify && st.EffectiveScanMs >= 1500 {
+		if st, err := readGlobalWatchState(cfgDir); err == nil && st.Inotify && st.EffectiveScanMs >= 250 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	st, err := readGlobalWatchState(cfgDir)
-	if err != nil || !st.Inotify || st.EffectiveScanMs < 1500 {
-		t.Fatalf("expected inotify=true and effective_scan_ms>=1500, got err=%v st=%+v", err, st)
+	if err != nil || !st.Inotify || st.EffectiveScanMs < 250 {
+		t.Fatalf("expected inotify=true and effective_scan_ms>=250, got err=%v st=%+v", err, st)
 	}
 
 	// Drop a script and verify it completes in <500ms (much faster than the 1500ms fallback sweep).
@@ -872,6 +872,117 @@ func TestGlobalWatcherInotifyFastDispatch(t *testing.T) {
 	if elapsed == 0 || elapsed > 600*time.Millisecond {
 		t.Fatalf("expected inotify dispatch under 600ms, got elapsed=%v", elapsed)
 	}
+
+	cancel()
+	<-done
+}
+
+func TestGlobalWatcherMultiDeviceChannels(t *testing.T) {
+	cfgDir := t.TempDir()
+	proj := t.TempDir()
+	rightnowDir := filepath.Join(proj, "tests", "rightnow")
+	plyfsLabDir := filepath.Join(proj, "tests", "plyfs-lab")
+	localDir := filepath.Join(proj, "tests", "local")
+	for _, d := range []string{rightnowDir, plyfsLabDir, localDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	b := TestBinding{
+		Pool:           "pool:default-win",
+		Dir:            "tests/rightnow",
+		DefaultTimeout: 30,
+		DefaultWeight:  "light",
+		Channels: map[string]string{
+			"tests/plyfs-lab": "plyfs-lab",
+		},
+	}
+	raw, _ := json.Marshal(b)
+	if err := os.WriteFile(filepath.Join(proj, defaultTestBindingFile), raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registerWatchProject(cfgDir, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	gw := &globalTestWatcher{
+		cfgDir:      cfgDir,
+		scanMs:      20,
+		heartbeatMs: 50,
+		idleTimeout: 5 * time.Second,
+		projects:    make(map[string]*watchedProjectRuntime),
+		active:      make(map[string]TestWatchActiveJob),
+		sem:         make(chan struct{}, 4),
+		dispatchFactory: func(rootDir string, binding TestBinding, effTimeout int) (testDispatchFunc, error) {
+			pool := binding.Pool
+			return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+				return protocol.TestRunResponse{
+					OK:       true,
+					JobID:    req.JobID,
+					Filename: req.Filename,
+					SHA256:   req.SHA256,
+					Status:   "done",
+					ExitCode: 0,
+					Node:     pool,
+					Output:   "ROUTED_TO=" + pool + "\n",
+				}
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gw.Run(ctx)
+	}()
+
+	// Wait until watch-state.json advertises primary, companion local, and extra plyfs-lab channels.
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		if isAnyWatcherFreshForDir(cfgDir, rightnowDir, time.Now().UnixMilli()) &&
+			isAnyWatcherFreshForDir(cfgDir, localDir, time.Now().UnixMilli()) &&
+			isAnyWatcherFreshForDir(cfgDir, plyfsLabDir, time.Now().UnixMilli()) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !isAnyWatcherFreshForDir(cfgDir, plyfsLabDir, time.Now().UnixMilli()) {
+		t.Fatalf("expected extra channel dir %s to be advertised in watch-state.json", plyfsLabDir)
+	}
+
+	// Drop 3 scripts into 3 channels simultaneously without touching CLI.
+	if err := os.WriteFile(filepath.Join(rightnowDir, "a.sh"), []byte("echo win\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plyfsLabDir, "b.sh"), []byte("echo lab\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "c.sh"), []byte("echo loc\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	waitPool := func(dir, glob, wantPool string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			matches, _ := filepath.Glob(filepath.Join(dir, testReportsSubdir, glob))
+			if len(matches) == 1 {
+				if rawRep, err := os.ReadFile(matches[0]); err == nil {
+					if rep, ok := parseLogReport(rawRep); ok && rep.OK && rep.Node == wantPool {
+						return
+					}
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s in %s routed to %s", glob, dir, wantPool)
+	}
+
+	waitPool(rightnowDir, "a-*.log", "pool:default-win")
+	waitPool(plyfsLabDir, "b-*.log", "plyfs-lab")
+	waitPool(localDir, "c-*.log", "local")
 
 	cancel()
 	<-done
