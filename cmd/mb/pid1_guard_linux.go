@@ -478,7 +478,7 @@ func piggybackPIDCheck(subcmd string) {
 	cb.EvaluateAutoTick(snap2, ppid1Z2)
 }
 
-func cmdGuard(args []string) {
+func cmdGuardLocal(args []string) {
 	if len(args) == 0 {
 		cmdGuardStatus(nil)
 		return

@@ -56,6 +56,7 @@ type Config struct {
 	MaxMemPct          float64           `json:"max_mem_pct,omitempty"`          // reject normal/heavy tasks when host memory usage >= pct (default 90, <0 disables)
 	MinAvailMemMB      int64             `json:"min_avail_mem_mb,omitempty"`     // reject normal/heavy tasks when host available memory < MB (default 512, <0 disables)
 	MaxPidsPct         float64           `json:"max_pids_pct,omitempty"`         // reject normal/heavy tasks when cgroup PID usage >= pct (default 60, <0 disables)
+	RescueBallast      int               `json:"rescue_ballast,omitempty"`       // optional sacrificial PID slots (Linux, max 16) releasable with zero forks
 	UpdateRepo         string            `json:"update_repo,omitempty"`          // GitHub repo for self-update (default nieyuanhong/mb)
 	GHToken            string            `json:"gh_token,omitempty"`             // optional GitHub token for private release downloads
 	ConfigPath         string            `json:"-"`                              // runtime config path (populated by main)
@@ -83,6 +84,9 @@ type Worker struct {
 	activeTests     map[string]context.CancelFunc
 	activeLogs      map[string]*cappedBuffer
 	recentTests     map[string]protocol.TestJobSummary
+	guardProcRoot   string
+	ballastMu       sync.Mutex
+	ballastProcs    []*ballastProc
 }
 
 func New(cfg Config) (*Worker, error) {
@@ -198,6 +202,9 @@ func (w *Worker) Run(ctx context.Context) error {
 	roundFails := 0
 	primaryFails := 0
 	var nextPrimaryProbe time.Time
+
+	w.startBallast(ctx)
+	defer w.releaseBallast()
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -429,6 +436,9 @@ func (w *Worker) handleEnvelope(ctx context.Context, srcRelay *client.RelayClien
 	case "ping":
 		// Always bypass execution slots so liveness & resource checks never starve.
 		replyBody = w.handlePing()
+	case "guard":
+		// Zero-fork in-process rescue control plane: always bypass execution slots and resource gates.
+		replyBody, postReply = w.handleGuard(msg.Body)
 	case "test_status":
 		// Fast-lane control plane: always bypass execution slots.
 		replyBody = w.handleTestStatus(msg.Body)

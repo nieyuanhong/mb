@@ -290,3 +290,44 @@ type TestCancelResponse struct {
 	Message   string `json:"message,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
+
+// GuardRequest is the body for Kind == "guard" (zero-fork in-process rescue control plane).
+type GuardRequest struct {
+	Action string `json:"action"`            // "status" (default), "kill", "release_ballast", "reset"
+	PID    int    `json:"pid,omitempty"`     // target PID (or PGID when PGID=true) for action=="kill"
+	PGID   bool   `json:"pgid,omitempty"`    // kill process group (-pid)
+	Signal string `json:"signal,omitempty"`  // "TERM" (default) or "KILL"
+	DryRun bool   `json:"dry_run,omitempty"` // for action=="reset": check gates without signaling PID 1
+}
+
+// GuardProcInfo summarizes a live process discovered via zero-fork /proc scan.
+type GuardProcInfo struct {
+	PID     int    `json:"pid"`
+	PPID    int    `json:"ppid"`
+	State   string `json:"state"`
+	Threads int    `json:"threads"`
+	Comm    string `json:"comm"`
+}
+
+// GuardResponse is the body for Kind == "reply" to a guard request.
+type GuardResponse struct {
+	OK             bool            `json:"ok"`
+	Node           string          `json:"node"`
+	OS             string          `json:"os"`
+	Action         string          `json:"action"`
+	PidsValid      bool            `json:"pids_valid,omitempty"`
+	PidsCurrent    int64           `json:"pids_current,omitempty"`
+	PidsMax        int64           `json:"pids_max,omitempty"`
+	PidsUsedPct    float64         `json:"pids_used_pct,omitempty"`
+	ZombiesTotal   int             `json:"zombies_total,omitempty"`
+	ZombiePPID1    int             `json:"zombie_ppid1,omitempty"`
+	PID1Comm       string          `json:"pid1_comm,omitempty"`
+	PID1SigtermOK  bool            `json:"pid1_sigterm_ok,omitempty"`
+	PID1TargetSafe bool            `json:"pid1_target_safe,omitempty"`
+	BallastCount   int             `json:"ballast_count,omitempty"`
+	TopProcs       []GuardProcInfo `json:"top_procs,omitempty"`
+	Triggered      bool            `json:"triggered,omitempty"`
+	Message        string          `json:"message,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	DurationMs     int64           `json:"duration_ms"`
+}

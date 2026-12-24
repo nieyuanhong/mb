@@ -11,6 +11,6 @@ func startLockedPID1Monitor(ctx context.Context, guard *localJobGuard) {}
 
 func piggybackPIDCheck(subcmd string) {}
 
-func cmdGuard(args []string) {
-	fmt.Println("mb guard: PID 1 cgroup guard is only supported on Linux")
+func cmdGuardLocal(args []string) {
+	fmt.Println("mb guard: local PID 1 cgroup guard is Linux-only (use 'mb guard -to <linux-node> status|kill|release-ballast|reset' for remote rescue)")
 }
