@@ -27,7 +27,7 @@ type dirNotifier struct {
 	closed    bool
 	closeOnce sync.Once
 
-	events chan string
+	events chan dirNotifyEvent
 }
 
 func newDirNotifier() (*dirNotifier, bool) {
@@ -45,13 +45,13 @@ func newDirNotifier() (*dirNotifier, bool) {
 		file:    f,
 		dirToWd: make(map[string]int),
 		wdToDir: make(map[int]string),
-		events:  make(chan string, 64),
+		events:  make(chan dirNotifyEvent, 64),
 	}
 	go dn.readLoop()
 	return dn, true
 }
 
-func (dn *dirNotifier) Events() <-chan string {
+func (dn *dirNotifier) Events() <-chan dirNotifyEvent {
 	if dn == nil {
 		return nil
 	}
@@ -158,8 +158,9 @@ func (dn *dirNotifier) readLoop() {
 				}
 				dn.mu.Unlock()
 			}
+			immediate := raw.Mask&(syscall.IN_CLOSE_WRITE|syscall.IN_MOVED_TO) != 0
 			select {
-			case dn.events <- dir:
+			case dn.events <- dirNotifyEvent{Dir: dir, Immediate: immediate}:
 			default:
 			}
 		}
