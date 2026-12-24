@@ -7,12 +7,26 @@ import (
 	"unsafe"
 )
 
-// ResourceSnapshot captures lightweight host memory and load watermarks with zero external deps.
+// ResourceSnapshot captures lightweight host memory, load, and cgroup PID watermarks with zero external deps.
 type ResourceSnapshot struct {
-	MemUsedPct float64
-	MemAvailMB int64
-	Load1      float64
-	Valid      bool
+	MemUsedPct  float64
+	MemAvailMB  int64
+	Load1       float64
+	Valid       bool
+	PidsCurrent int64
+	PidsMax     int64
+	PidsUsedPct float64
+	PidsValid   bool
+}
+
+// SampleSystemResources returns a snapshot of host memory watermarks (cgroup PIDs are N/A on Windows).
+func SampleSystemResources() ResourceSnapshot {
+	return sampleSystemResources()
+}
+
+// SampleCgroupPidsFrom is a no-op on Windows.
+func SampleCgroupPidsFrom(dir string) (cur, maxVal int64, pct float64, ok bool) {
+	return 0, 0, 0, false
 }
 
 type memoryStatusEx struct {

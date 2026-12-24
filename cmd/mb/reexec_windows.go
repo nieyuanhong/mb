@@ -20,6 +20,12 @@ func signalWatchReload(pid int) error {
 	return errors.New("SIGHUP reload is not supported on Windows")
 }
 
+func registerReapSignal(ch chan<- os.Signal) {}
+
+func signalWatchReap(pid int) error {
+	return errors.New("SIGUSR1 reap is not supported on Windows")
+}
+
 func terminateWatchProcess(pid int) error {
 	p, err := os.FindProcess(pid)
 	if err != nil {

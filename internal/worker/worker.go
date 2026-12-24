@@ -28,6 +28,7 @@ const (
 	defaultConcurrency       = 8
 	defaultMaxMemPct         = 90.0
 	defaultMinAvailMemMB     = 512
+	defaultMaxPidsPct        = 60.0
 	maxBatchSteps            = 32
 	defaultBatchStepMaxBytes = 16 * 1024  // 16 KiB per step default
 	minBatchStepMaxBytes     = 512        // floor when explicit per-step cap is given
@@ -54,6 +55,7 @@ type Config struct {
 	EnableTestConsumer bool              `json:"enable_test_consumer,omitempty"` // opt-in decoupled test script consumer (default false)
 	MaxMemPct          float64           `json:"max_mem_pct,omitempty"`          // reject normal/heavy tasks when host memory usage >= pct (default 90, <0 disables)
 	MinAvailMemMB      int64             `json:"min_avail_mem_mb,omitempty"`     // reject normal/heavy tasks when host available memory < MB (default 512, <0 disables)
+	MaxPidsPct         float64           `json:"max_pids_pct,omitempty"`         // reject normal/heavy tasks when cgroup PID usage >= pct (default 60, <0 disables)
 	UpdateRepo         string            `json:"update_repo,omitempty"`          // GitHub repo for self-update (default nieyuanhong/mb)
 	GHToken            string            `json:"gh_token,omitempty"`             // optional GitHub token for private release downloads
 	ConfigPath         string            `json:"-"`                              // runtime config path (populated by main)
@@ -141,6 +143,9 @@ func New(cfg Config) (*Worker, error) {
 	}
 	if cfg.MinAvailMemMB == 0 {
 		cfg.MinAvailMemMB = defaultMinAvailMemMB
+	}
+	if cfg.MaxPidsPct == 0 {
+		cfg.MaxPidsPct = defaultMaxPidsPct
 	}
 	lightCap := max(32, conc*4)
 	dispatchCap := max(64, conc*8)
@@ -316,14 +321,16 @@ func (w *Worker) sampleResources() ResourceSnapshot {
 
 func (w *Worker) checkResourcePressure() string {
 	snap := w.sampleResources()
-	if !snap.Valid {
-		return ""
+	if snap.Valid {
+		if w.cfg.MaxMemPct > 0 && snap.MemUsedPct >= w.cfg.MaxMemPct {
+			return fmt.Sprintf("worker busy: host memory pressure (used %.1f%% >= limit %.1f%%, avail %dMB)", snap.MemUsedPct, w.cfg.MaxMemPct, snap.MemAvailMB)
+		}
+		if w.cfg.MinAvailMemMB > 0 && snap.MemAvailMB < w.cfg.MinAvailMemMB {
+			return fmt.Sprintf("worker busy: low host available memory (%dMB < min %dMB, used %.1f%%)", snap.MemAvailMB, w.cfg.MinAvailMemMB, snap.MemUsedPct)
+		}
 	}
-	if w.cfg.MaxMemPct > 0 && snap.MemUsedPct >= w.cfg.MaxMemPct {
-		return fmt.Sprintf("worker busy: host memory pressure (used %.1f%% >= limit %.1f%%, avail %dMB)", snap.MemUsedPct, w.cfg.MaxMemPct, snap.MemAvailMB)
-	}
-	if w.cfg.MinAvailMemMB > 0 && snap.MemAvailMB < w.cfg.MinAvailMemMB {
-		return fmt.Sprintf("worker busy: low host available memory (%dMB < min %dMB, used %.1f%%)", snap.MemAvailMB, w.cfg.MinAvailMemMB, snap.MemUsedPct)
+	if snap.PidsValid && w.cfg.MaxPidsPct > 0 && snap.PidsUsedPct >= w.cfg.MaxPidsPct {
+		return fmt.Sprintf("worker busy: cgroup PID pressure (used %d/%d = %.1f%% >= limit %.1f%%)", snap.PidsCurrent, snap.PidsMax, snap.PidsUsedPct, w.cfg.MaxPidsPct)
 	}
 	return ""
 }
@@ -588,6 +595,11 @@ func (w *Worker) handlePing() protocol.PingResponse {
 		resp.MemUsedPct = float64(int(snap.MemUsedPct*10+0.5)) / 10.0
 		resp.MemAvailMB = snap.MemAvailMB
 		resp.Load1 = float64(int(snap.Load1*100+0.5)) / 100.0
+	}
+	if snap.PidsValid {
+		resp.PidsCurrent = snap.PidsCurrent
+		resp.PidsMax = snap.PidsMax
+		resp.PidsUsedPct = float64(int(snap.PidsUsedPct*10+0.5)) / 10.0
 	}
 	return resp
 }
