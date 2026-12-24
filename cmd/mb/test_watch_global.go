@@ -25,6 +25,7 @@ const (
 	globalWatchStateFilename = "watch-state.json"
 	globalWatchLogFilename   = "watch.log"
 	maxGlobalWatchParallel   = 8
+	maxGlobalAsyncParallel   = 4
 	maxPidBackpressureRetry  = 12
 )
 
@@ -327,6 +328,7 @@ type globalTestWatcher struct {
 	active     map[string]TestWatchActiveJob
 	lastActive time.Time
 	sem        chan struct{}
+	asyncSem   chan struct{}
 	wg         sync.WaitGroup
 }
 
@@ -784,10 +786,13 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 				continue
 			}
 		}
+		_, isAsync := parseLocalScriptDirectives(content)
+		isLocalAsync := isLocalTestPool(ch.pool) && isAsync
 		gw.active[activeKey] = TestWatchActiveJob{
 			Filename:  name,
 			SHA256:    shaHex,
 			StartedAt: time.Now().Unix(),
+			Async:     isLocalAsync,
 		}
 		gw.lastActive = time.Now()
 		gw.mu.Unlock()
@@ -807,9 +812,14 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 
 func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChannel, activeKey, jobID, filename, shaHex string, content []byte, reportPath string) {
 	defer gw.wg.Done()
+	_, isAsync := parseLocalScriptDirectives(content)
+	slotSem := gw.sem
+	if isLocalTestPool(ch.pool) && isAsync && gw.asyncSem != nil {
+		slotSem = gw.asyncSem
+	}
 	select {
-	case gw.sem <- struct{}{}:
-		defer func() { <-gw.sem }()
+	case slotSem <- struct{}{}:
+		defer func() { <-slotSem }()
 	case <-ctx.Done():
 		gw.mu.Lock()
 		delete(gw.active, activeKey)
@@ -919,6 +929,9 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 	gw.lastActive = time.Now()
 	if gw.degraded == nil {
 		gw.degraded = make(map[string]string)
+	}
+	if gw.asyncSem == nil {
+		gw.asyncSem = make(chan struct{}, maxGlobalAsyncParallel)
 	}
 	gw.notifier, gw.useInotify = newDirNotifier()
 	defer func() {
