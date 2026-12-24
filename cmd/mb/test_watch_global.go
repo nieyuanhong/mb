@@ -24,10 +24,65 @@ const (
 	watchRegistryFilename    = "watch-registry.json"
 	globalWatchStateFilename = "watch-state.json"
 	globalWatchLogFilename   = "watch.log"
+	asyncHistoryFilename     = "async-history.jsonl"
+	asyncHistoryMaxEntries   = 50
 	maxGlobalWatchParallel   = 8
 	maxGlobalAsyncParallel   = 4
 	maxPidBackpressureRetry  = 12
 )
+
+// dirNotifyEvent carries an inotify directory wakeup and whether the event
+// was a completed write/rename (IN_CLOSE_WRITE / IN_MOVED_TO) eligible for 0ms dispatch.
+type dirNotifyEvent struct {
+	Dir       string
+	Immediate bool
+}
+
+// AsyncJobReceipt records the terminal state of a local # mb:async=true job in ~/.config/mb/async-history.jsonl.
+type AsyncJobReceipt struct {
+	JobID      string `json:"job_id"`
+	Key        string `json:"key"`
+	Filename   string `json:"filename"`
+	OK         bool   `json:"ok"`
+	Status     string `json:"status"`
+	ExitCode   int    `json:"exit_code"`
+	DurationMs int64  `json:"duration_ms"`
+	Error      string `json:"error,omitempty"`
+	ReportPath string `json:"report_path"`
+	FinishedAt int64  `json:"finished_at"`
+}
+
+func appendAsyncHistory(cfgDir string, rec AsyncJobReceipt) {
+	if cfgDir == "" {
+		return
+	}
+	if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		return
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	p := filepath.Join(cfgDir, asyncHistoryFilename)
+	var lines []string
+	if raw, err := os.ReadFile(p); err == nil {
+		for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if strings.TrimSpace(l) != "" {
+				lines = append(lines, l)
+			}
+		}
+	}
+	lines = append(lines, string(line))
+	if len(lines) > asyncHistoryMaxEntries {
+		lines = lines[len(lines)-asyncHistoryMaxEntries:]
+	}
+	out := strings.Join(lines, "\n") + "\n"
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
+	if err := os.WriteFile(tmp, []byte(out), 0644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, p)
+}
 
 // WatchRegistry stores registered project root directories watched by the global daemon.
 type WatchRegistry struct {
@@ -663,7 +718,7 @@ func (gw *globalTestWatcher) scanOnce(ctx context.Context) bool {
 	hasPending := false
 	for _, rt := range rts {
 		for _, ch := range rt.allChannels() {
-			if gw.scanChannel(ctx, ch) {
+			if gw.scanChannel(ctx, ch, false) {
 				hasPending = true
 			}
 		}
@@ -671,12 +726,12 @@ func (gw *globalTestWatcher) scanOnce(ctx context.Context) bool {
 	return hasPending
 }
 
-func (gw *globalTestWatcher) scanDirEvent(ctx context.Context, dir string) bool {
-	if dir == "" {
+func (gw *globalTestWatcher) scanDirEvent(ctx context.Context, ev dirNotifyEvent) bool {
+	if ev.Dir == "" {
 		gw.syncNotifierDirs()
 		return gw.scanOnce(ctx)
 	}
-	clean := filepath.Clean(dir)
+	clean := filepath.Clean(ev.Dir)
 	gw.mu.Lock()
 	var matched []*watchedChannel
 	parentHit := false
@@ -700,14 +755,14 @@ func (gw *globalTestWatcher) scanDirEvent(ctx context.Context, dir string) bool 
 	}
 	hasPending := false
 	for _, ch := range matched {
-		if gw.scanChannel(ctx, ch) {
+		if gw.scanChannel(ctx, ch, ev.Immediate) {
 			hasPending = true
 		}
 	}
 	return hasPending
 }
 
-func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel) bool {
+func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel, immediate bool) bool {
 	entries, err := os.ReadDir(ch.testDir)
 	if err != nil {
 		return false
@@ -737,9 +792,12 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 		prev, ok := ch.seen[name]
 		modUnix := info.ModTime().UnixNano()
 		if !ok || prev.size != info.Size() || prev.modUnix != modUnix {
-			ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false, done: false}
-			hasPending = true
-			continue
+			if !immediate {
+				ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false, done: false}
+				hasPending = true
+				continue
+			}
+			ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: true, done: false}
 		}
 		if prev.done {
 			continue
@@ -867,6 +925,21 @@ func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChann
 		}
 		ch.completed[jobID] = true
 	}
+	terminal := !(resp.Status == "busy" || resp.Status == "error") || (ch.retries[jobID].count >= maxPidBackpressureRetry)
+	if isLocalTestPool(ch.pool) && isAsync && terminal {
+		appendAsyncHistory(gw.cfgDir, AsyncJobReceipt{
+			JobID:      resp.JobID,
+			Key:        activeKey,
+			Filename:   resp.Filename,
+			OK:         resp.OK,
+			Status:     resp.Status,
+			ExitCode:   resp.ExitCode,
+			DurationMs: resp.DurationMs,
+			Error:      resp.Error,
+			ReportPath: reportPath,
+			FinishedAt: resp.FinishedAt,
+		})
+	}
 	delete(gw.active, activeKey)
 	gw.lastActive = time.Now()
 	gw.mu.Unlock()
@@ -973,7 +1046,7 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 
 	armPending(gw.scanOnce(ctx))
 
-	var notifyCh <-chan string
+	var notifyCh <-chan dirNotifyEvent
 	if gw.notifier != nil {
 		notifyCh = gw.notifier.Events()
 	}

@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nieyuanhong/mb/internal/protocol"
@@ -79,5 +82,69 @@ func TestRunLocalScriptRespectsDirectiveTimeout(t *testing.T) {
 	resp := runLocalTestScript(context.Background(), t.TempDir(), req)
 	if resp.Status != "timeout" || resp.ExitCode != 124 {
 		t.Fatalf("expected timeout(124), got status=%q exit=%d err=%q", resp.Status, resp.ExitCode, resp.Error)
+	}
+}
+
+func TestAppendAsyncHistoryAndImmediateCloseWrite(t *testing.T) {
+	cfgDir := t.TempDir()
+	for i := 0; i < 55; i++ {
+		appendAsyncHistory(cfgDir, AsyncJobReceipt{
+			JobID:    "job",
+			Filename: "a.sh",
+			OK:       true,
+			Status:   "ok",
+			ExitCode: 0,
+		})
+	}
+	raw, err := os.ReadFile(filepath.Join(cfgDir, asyncHistoryFilename))
+	if err != nil {
+		t.Fatalf("read async-history.jsonl: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != asyncHistoryMaxEntries {
+		t.Fatalf("expected %d lines, got %d", asyncHistoryMaxEntries, len(lines))
+	}
+
+	// Verify immediate=true dispatches non-empty script on first scan (0ms fast path)
+	dir := t.TempDir()
+	dispatched := make(chan string, 1)
+	gw := &globalTestWatcher{
+		cfgDir:   cfgDir,
+		active:   map[string]TestWatchActiveJob{},
+		sem:      make(chan struct{}, 2),
+		asyncSem: make(chan struct{}, 2),
+	}
+	ch := &watchedChannel{
+		pool:      "local",
+		testDir:   dir,
+		keyPrefix: "test/local/",
+		seen:      map[string]fileStabilityEntry{},
+		completed: map[string]bool{},
+		retries:   map[string]retryRecord{},
+		dispatchFn: func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+			dispatched <- req.Filename
+			return protocol.TestRunResponse{OK: true, JobID: req.JobID, Filename: req.Filename, SHA256: req.SHA256, Status: "ok"}
+		},
+	}
+	// Empty file must NOT dispatch even with immediate=true
+	_ = os.WriteFile(filepath.Join(dir, "empty.sh"), nil, 0644)
+	gw.scanChannel(context.Background(), ch, true)
+	select {
+	case f := <-dispatched:
+		t.Fatalf("empty file %q should not dispatch", f)
+	default:
+	}
+
+	// Non-empty file MUST dispatch immediately on first scan when immediate=true
+	_ = os.WriteFile(filepath.Join(dir, "fast.sh"), []byte("#!/usr/bin/env bash\necho ok\n"), 0644)
+	gw.scanChannel(context.Background(), ch, true)
+	gw.wg.Wait()
+	select {
+	case f := <-dispatched:
+		if f != "fast.sh" {
+			t.Fatalf("got %q, want fast.sh", f)
+		}
+	default:
+		t.Fatalf("expected immediate dispatch of fast.sh")
 	}
 }
