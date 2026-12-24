@@ -27,12 +27,27 @@ func enableChildSubreaper() error {
 // is os.Getpid() and skips any PID actively managed by exec.Cmd.Wait (isManaged).
 // Reaping by explicit PID avoids racing with Go's os/exec Wait calls.
 func reapOrphanZombies(isManaged func(int) bool) int {
-	entries, err := os.ReadDir("/proc")
+	reaped, _, _ := scanAndReapZombies(isManaged)
+	return reaped
+}
+
+// scanAndReapZombies performs a single zero-fork /proc scan that both reaps
+// orphaned zombies reparented to os.Getpid() and counts total + PPID=1 zombies.
+func scanAndReapZombies(isManaged func(int) bool) (reaped int, totalZombies int, ppid1Zombies int) {
+	return scanProcZombies("/proc", os.Getpid(), isManaged, true)
+}
+
+// countZombiesSnapshot performs a read-only zero-fork /proc scan for total and PPID=1 zombies.
+func countZombiesSnapshot() (totalZombies int, ppid1Zombies int) {
+	_, totalZombies, ppid1Zombies = scanProcZombies("/proc", os.Getpid(), nil, false)
+	return totalZombies, ppid1Zombies
+}
+
+func scanProcZombies(procRoot string, selfPID int, isManaged func(int) bool, doReap bool) (reaped int, totalZombies int, ppid1Zombies int) {
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		return 0
+		return 0, 0, 0
 	}
-	selfPID := os.Getpid()
-	reaped := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -41,11 +56,19 @@ func reapOrphanZombies(isManaged func(int) bool) int {
 		if err != nil || pid <= 1 || pid == selfPID {
 			continue
 		}
-		if isManaged != nil && isManaged(pid) {
+		ppid, isZombie := readProcPPidAndZombie(filepath.Join(procRoot, entry.Name(), "status"))
+		if !isZombie {
 			continue
 		}
-		ppid, isZombie := readProcPPidAndZombie(filepath.Join("/proc", entry.Name(), "status"))
-		if !isZombie || ppid != selfPID {
+		totalZombies++
+		if ppid == 1 {
+			ppid1Zombies++
+			continue
+		}
+		if !doReap || ppid != selfPID {
+			continue
+		}
+		if isManaged != nil && isManaged(pid) {
 			continue
 		}
 		var ws syscall.WaitStatus
@@ -54,7 +77,7 @@ func reapOrphanZombies(isManaged func(int) bool) int {
 			reaped++
 		}
 	}
-	return reaped
+	return reaped, totalZombies, ppid1Zombies
 }
 
 func readProcPPidAndZombie(statusPath string) (ppid int, isZombie bool) {

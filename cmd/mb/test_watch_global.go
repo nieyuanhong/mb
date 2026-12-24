@@ -71,8 +71,9 @@ type GlobalWatchState struct {
 	PidsUsedPct     float64                       `json:"pids_used_pct,omitempty"`
 	MaxPidsPct      float64                       `json:"max_pids_pct,omitempty"`
 	HardPidsPct     float64                       `json:"hard_pids_pct,omitempty"`
-	ReapedCount     int64                         `json:"reaped_count,omitempty"`
-	ZombiesReaped   int64                         `json:"zombies_reaped,omitempty"`
+	ReapedCount      int64                         `json:"reaped_count,omitempty"`
+	ZombiesReaped    int64                         `json:"zombies_reaped,omitempty"`
+	ZombiePPID1Count int64                         `json:"zombie_ppid1_count,omitempty"`
 	Projects        []GlobalWatchedProject        `json:"projects"`
 	Active          map[string]TestWatchActiveJob `json:"active"`
 }
@@ -641,6 +642,7 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 		st.HardPidsPct = gw.localGuard.hardPidsPct
 		st.ReapedCount = gw.localGuard.ReapedCount()
 		st.ZombiesReaped = gw.localGuard.ZombiesReaped()
+		st.ZombiePPID1Count = gw.localGuard.ZombiePPID1Count()
 	}
 	return st
 }
@@ -912,6 +914,7 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 	if err := enableChildSubreaper(); err != nil {
 		fmt.Fprintf(os.Stderr, "[mb test watch global] warn: enableChildSubreaper: %v\n", err)
 	}
+	startLockedPID1Monitor(ctx, gw.localGuard)
 	gw.startedAtUnixMs = time.Now().UnixMilli()
 	gw.lastActive = time.Now()
 	if gw.degraded == nil {
