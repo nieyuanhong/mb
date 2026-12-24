@@ -412,8 +412,8 @@ func TestClampTestTimeout(t *testing.T) {
 	if got := clampTestTimeout("local", 450); got != 450 {
 		t.Fatalf("expected local timeout 450, got %d", got)
 	}
-	if got := clampTestTimeout("pool:local", 999); got != 600 {
-		t.Fatalf("expected capped local timeout 600, got %d", got)
+	if got := clampTestTimeout("pool:local", 9999); got != 1800 {
+		t.Fatalf("expected capped local timeout 1800, got %d", got)
 	}
 	if got := clampTestTimeout("pool:windows-sandbox", 0); got != 60 {
 		t.Fatalf("expected default remote timeout 60, got %d", got)

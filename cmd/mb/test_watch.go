@@ -41,6 +41,7 @@ type TestWatchActiveJob struct {
 	Filename  string `json:"filename"`
 	SHA256    string `json:"sha256"`
 	StartedAt int64  `json:"started_at"`
+	Async     bool   `json:"async,omitempty"`
 }
 
 // TestWatchState is persisted atomically to tests/rightnow/.reports/_state.json,

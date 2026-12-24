@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,12 +27,60 @@ const (
 	defaultRemoteTestTimeoutSec = 60
 	maxRemoteTestTimeoutSec     = 120
 	defaultLocalTestTimeoutSec  = 120
-	maxLocalTestTimeoutSec      = 600
+	maxLocalTestTimeoutSec      = 1800
+	maxDirectiveScanLines       = 10
 	defaultCompanionLocalDir    = "tests/local"
 )
 
+// parseLocalScriptDirectives scans the first 10 lines of a local script for lightweight
+// comment headers: `# mb:timeout=<sec>` (up to 1800s) and `# mb:async` / `# mb:async=true`.
+func parseLocalScriptDirectives(content []byte) (timeoutSec int, async bool) {
+	lines := strings.SplitN(string(content), "\n", maxDirectiveScanLines+1)
+	if len(lines) > maxDirectiveScanLines {
+		lines = lines[:maxDirectiveScanLines]
+	}
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(line, "#"):
+			line = strings.TrimSpace(line[1:])
+		case strings.HasPrefix(line, "//"):
+			line = strings.TrimSpace(line[2:])
+		case len(line) >= 4 && strings.EqualFold(line[:4], "rem "):
+			line = strings.TrimSpace(line[4:])
+		default:
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(line), "mb:") {
+			continue
+		}
+		rest := strings.TrimSpace(line[3:])
+		for _, tok := range strings.Fields(rest) {
+			k, v, hasEq := strings.Cut(tok, "=")
+			if !hasEq {
+				k, v, hasEq = strings.Cut(tok, ":")
+			}
+			kl := strings.ToLower(strings.TrimSpace(k))
+			vl := strings.ToLower(strings.TrimSpace(v))
+			switch kl {
+			case "timeout":
+				if n, err := strconv.Atoi(vl); err == nil && n > 0 {
+					timeoutSec = n
+				}
+			case "async":
+				if !hasEq || vl == "1" || vl == "true" || vl == "yes" || vl == "on" {
+					async = true
+				} else if vl == "0" || vl == "false" || vl == "no" || vl == "off" {
+					async = false
+				}
+			}
+		}
+	}
+	return timeoutSec, async
+}
+
 // clampTestTimeout applies pool-specific default and upper timeout bounds
-// (local pool allows up to 600s for long builds/soaks; remote pools cap at 120s).
+// (local pool allows up to 1800s for long builds/CI waits; remote pools cap at 120s).
 func clampTestTimeout(pool string, timeoutSec int) int {
 	if isLocalTestPool(pool) {
 		if timeoutSec <= 0 {
@@ -205,7 +254,11 @@ func runLocalTestScriptWithGuard(ctx context.Context, cwd string, req protocol.T
 
 	openLog(actualSHA)
 
-	timeoutSec := clampTestTimeout("local", req.Timeout)
+	effReqTimeout := req.Timeout
+	if dirTimeout, _ := parseLocalScriptDirectives(content); dirTimeout > 0 {
+		effReqTimeout = dirTimeout
+	}
+	timeoutSec := clampTestTimeout("local", effReqTimeout)
 
 	tmpDir, err := os.MkdirTemp("", "mb-local-test-"+req.JobID+"-*")
 	if err != nil {
