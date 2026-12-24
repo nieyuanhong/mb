@@ -255,7 +255,26 @@ func runLocalTestScriptWithGuard(ctx context.Context, cwd string, req protocol.T
 	cmd.Stdout = streamW
 	cmd.Stderr = streamW
 
-	if startErr := cmd.Start(); startErr != nil {
+	if guard != nil {
+		guard.startMu.Lock()
+	}
+	startErr := cmd.Start()
+	var tracked *trackedLocalJob
+	if startErr == nil && guard != nil && cmd.Process != nil {
+		tracked = &trackedLocalJob{
+			JobID:     req.JobID,
+			Filename:  req.Filename,
+			PGID:      cmd.Process.Pid,
+			StartedAt: start,
+			Deadline:  deadline,
+			Cancel:    cancel,
+		}
+		guard.Register(tracked)
+	}
+	if guard != nil {
+		guard.startMu.Unlock()
+	}
+	if startErr != nil {
 		if worker.IsEAGAIN(startErr) {
 			if guard != nil {
 				guard.ReapVictim("eagain", time.Now())
@@ -279,18 +298,7 @@ func runLocalTestScriptWithGuard(ctx context.Context, cwd string, req protocol.T
 			StartedAt:  start.Unix(), FinishedAt: time.Now().Unix(),
 		}, false)
 	}
-
-	var tracked *trackedLocalJob
-	if guard != nil && cmd.Process != nil {
-		tracked = &trackedLocalJob{
-			JobID:     req.JobID,
-			Filename:  req.Filename,
-			PGID:      cmd.Process.Pid,
-			StartedAt: start,
-			Deadline:  deadline,
-			Cancel:    cancel,
-		}
-		guard.Register(tracked)
+	if tracked != nil {
 		defer guard.Unregister(req.JobID)
 	}
 

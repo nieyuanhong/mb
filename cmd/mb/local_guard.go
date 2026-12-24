@@ -41,9 +41,11 @@ type localJobGuard struct {
 	threadCounter func(map[int]struct{}) map[int]int
 	killer        func(pgid int) error
 
-	mu          sync.Mutex
-	jobs        map[string]*trackedLocalJob
-	reapedCount atomic.Int64
+	startMu       sync.Mutex
+	mu            sync.Mutex
+	jobs          map[string]*trackedLocalJob
+	reapedCount   atomic.Int64
+	zombiesReaped atomic.Int64
 }
 
 func newLocalJobGuard() *localJobGuard {
@@ -121,6 +123,43 @@ func (g *localJobGuard) ReapedCount() int64 {
 		return 0
 	}
 	return g.reapedCount.Load()
+}
+
+func (g *localJobGuard) ZombiesReaped() int64 {
+	if g == nil {
+		return 0
+	}
+	return g.zombiesReaped.Load()
+}
+
+func (g *localJobGuard) isManagedPID(pid int) bool {
+	if g == nil || pid <= 0 {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, j := range g.jobs {
+		if j != nil && j.PGID == pid {
+			return true
+		}
+	}
+	return false
+}
+
+// ReapOrphanZombies reaps orphaned descendant zombie processes reparented to mb
+// via Linux PR_SET_CHILD_SUBREAPER, skipping active direct children managed by cmd.Wait.
+func (g *localJobGuard) ReapOrphanZombies() int {
+	if g == nil {
+		return 0
+	}
+	g.startMu.Lock()
+	n := reapOrphanZombies(g.isManagedPID)
+	g.startMu.Unlock()
+	if n > 0 {
+		total := g.zombiesReaped.Add(int64(n))
+		fmt.Fprintf(os.Stderr, "[mb local guard] ZOMBIE_REAP count=%d total=%d\n", n, total)
+	}
+	return n
 }
 
 // ReapVictim selects one active local job using zero-fork smart victim priority:
@@ -211,6 +250,9 @@ func (g *localJobGuard) ReapVictim(reason string, now time.Time) (jobID string, 
 // It reaps any overdue local job (deadline + 2s grace) or, if cgroup PID usage >= hardPidsPct,
 // reaps the top offending local job PGID.
 func (g *localJobGuard) CheckHeartbeatPressure(now time.Time) (snap worker.ResourceSnapshot, reaped bool) {
+	if g != nil {
+		g.ReapOrphanZombies()
+	}
 	snap = g.sample()
 	if g == nil {
 		return snap, false
