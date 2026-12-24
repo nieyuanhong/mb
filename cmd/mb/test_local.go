@@ -255,7 +255,9 @@ func runLocalTestScriptWithGuard(ctx context.Context, cwd string, req protocol.T
 	cmd.Stdout = streamW
 	cmd.Stderr = streamW
 
+	beforePPID1 := 0
 	if guard != nil {
+		_, beforePPID1 = countZombiesSnapshot()
 		guard.startMu.Lock()
 	}
 	startErr := cmd.Start()
@@ -304,6 +306,17 @@ func runLocalTestScriptWithGuard(ctx context.Context, cwd string, req protocol.T
 
 	runErr := cmd.Wait()
 	finished := time.Now()
+	if guard != nil {
+		_, afterPPID1 := countZombiesSnapshot()
+		guard.zombiePPID1.Store(int64(afterPPID1))
+		if afterPPID1 > beforePPID1 {
+			warnLine := fmt.Sprintf("[mb local guard] WARN: job %s (%s) increased PPID=1 zombies by +%d (%d -> %d)\n", req.JobID, req.Filename, afterPPID1-beforePPID1, beforePPID1, afterPPID1)
+			fmt.Fprint(os.Stderr, warnLine)
+			if logFile != nil {
+				_, _ = logFile.WriteString("\n" + warnLine)
+			}
+		}
+	}
 	durMs := finished.Sub(start).Milliseconds()
 
 	exitCode := 0

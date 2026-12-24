@@ -46,6 +46,7 @@ type localJobGuard struct {
 	jobs          map[string]*trackedLocalJob
 	reapedCount   atomic.Int64
 	zombiesReaped atomic.Int64
+	zombiePPID1   atomic.Int64
 }
 
 func newLocalJobGuard() *localJobGuard {
@@ -132,6 +133,13 @@ func (g *localJobGuard) ZombiesReaped() int64 {
 	return g.zombiesReaped.Load()
 }
 
+func (g *localJobGuard) ZombiePPID1Count() int64 {
+	if g == nil {
+		return 0
+	}
+	return g.zombiePPID1.Load()
+}
+
 func (g *localJobGuard) isManagedPID(pid int) bool {
 	if g == nil || pid <= 0 {
 		return false
@@ -153,8 +161,9 @@ func (g *localJobGuard) ReapOrphanZombies() int {
 		return 0
 	}
 	g.startMu.Lock()
-	n := reapOrphanZombies(g.isManagedPID)
+	n, _, ppid1 := scanAndReapZombies(g.isManagedPID)
 	g.startMu.Unlock()
+	g.zombiePPID1.Store(int64(ppid1))
 	if n > 0 {
 		total := g.zombiesReaped.Add(int64(n))
 		fmt.Fprintf(os.Stderr, "[mb local guard] ZOMBIE_REAP count=%d total=%d\n", n, total)
