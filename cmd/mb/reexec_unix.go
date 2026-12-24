@@ -27,6 +27,14 @@ func signalWatchReload(pid int) error {
 	return syscall.Kill(pid, syscall.SIGHUP)
 }
 
+func registerReapSignal(ch chan<- os.Signal) {
+	signal.Notify(ch, syscall.SIGUSR1)
+}
+
+func signalWatchReap(pid int) error {
+	return syscall.Kill(pid, syscall.SIGUSR1)
+}
+
 func terminateWatchProcess(pid int) error {
 	return syscall.Kill(pid, syscall.SIGTERM)
 }

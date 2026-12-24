@@ -363,6 +363,7 @@ func cmdTestWatch(args []string) {
 	daemon := fs.Bool("daemon", false, "Detach into background (Setsid) and return immediately once state file is live")
 	restart := fs.Bool("restart", false, "Gracefully reload the running global watcher (drains active jobs; starts one if not running)")
 	statusFlag := fs.Bool("status", false, "Print current global watcher status, channels, and active/degraded projects")
+	reapFlag := fs.Bool("reap", false, "Send SIGUSR1 to the running global watcher to zero-fork reap the top runaway local job PGID")
 	keyHex := fs.String("key", "", "Optional explicit 64-hex queue key")
 	relayURL := fs.String("relay", "", "Override relay URL (single endpoint)")
 	token := fs.String("token", "", "Override MB_INGRESS_TOKEN")
@@ -383,6 +384,10 @@ func cmdTestWatch(args []string) {
 
 	if *statusFlag {
 		cmdTestWatchStatus()
+		return
+	}
+	if *reapFlag {
+		cmdTestWatchReap()
 		return
 	}
 	if !*single && strings.TrimSpace(*bindingFile) == "" {
@@ -812,6 +817,7 @@ func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	localGuard := newLocalJobGuard()
 	gw := &globalTestWatcher{
 		cfgDir:          cfgDir,
 		scanMs:          scanMs,
@@ -822,10 +828,11 @@ func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle
 		projects:        make(map[string]*watchedProjectRuntime),
 		active:          make(map[string]TestWatchActiveJob),
 		sem:             make(chan struct{}, maxGlobalWatchParallel),
+		localGuard:      localGuard,
 		dispatchFactory: func(rootDir string, b TestBinding, effTimeout int) (testDispatchFunc, error) {
 			if isLocalTestPool(b.Pool) {
 				return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
-					return runLocalTestScriptStream(ctx, rootDir, req, logPath)
+					return runLocalTestScriptWithGuard(ctx, rootDir, req, logPath, localGuard)
 				}, nil
 			}
 			key, err := resolveQueueKey(b.Pool, keyHex)
@@ -840,8 +847,12 @@ func cmdTestWatchGlobal(scanMs, heartbeatMs, timeoutSec int, weight string, idle
 	reloadCh := make(chan os.Signal, 2)
 	registerReloadSignal(reloadCh)
 	defer signal.Stop(reloadCh)
+	reapCh := make(chan os.Signal, 2)
+	registerReapSignal(reapCh)
+	defer signal.Stop(reapCh)
 	gw.binWatcher = newBinaryChangeWatcher(exePath)
 	gw.reloadCh = reloadCh
+	gw.reapCh = reapCh
 
 	fmt.Fprintf(os.Stderr, "[mb test watch global] pid=%d version=%s scan=%dms state=%s registry=%s\n",
 		os.Getpid(), version.Version, scanMs, globalWatchStatePath(cfgDir), watchRegistryPath(cfgDir))
@@ -928,6 +939,12 @@ func cmdTestWatchStatus() {
 		"draining":           st.Draining,
 		"started_at_unix_ms": st.StartedAtUnixMs,
 		"heartbeat_unix_ms":  st.HeartbeatUnixMs,
+		"pids_current":       st.PidsCurrent,
+		"pids_max":           st.PidsMax,
+		"pids_used_pct":      st.PidsUsedPct,
+		"max_pids_pct":       st.MaxPidsPct,
+		"hard_pids_pct":      st.HardPidsPct,
+		"reaped_count":       st.ReapedCount,
 		"active_jobs":        len(st.Active),
 		"active_projects":    activeCount,
 		"degraded_projects":  degradedCount,
@@ -935,5 +952,25 @@ func cmdTestWatchStatus() {
 		"registry_file":      watchRegistryPath(cfgDir),
 		"projects":           st.Projects,
 		"active":             st.Active,
+	})
+}
+
+func cmdTestWatchReap() {
+	cfgDir, err := resolveWatchConfigDir()
+	if err != nil {
+		fatal(err)
+	}
+	st, rErr := readGlobalWatchState(cfgDir)
+	if rErr != nil || !isGlobalWatchStateFresh(st, time.Now().UnixMilli()) {
+		fatal(fmt.Errorf("no fresh global watcher running (state=%s)", globalWatchStatePath(cfgDir)))
+	}
+	if err := signalWatchReap(st.PID); err != nil {
+		fatal(fmt.Errorf("signal reap to watcher pid=%d: %w", st.PID, err))
+	}
+	printJSON(map[string]any{
+		"ok":          true,
+		"signaled":    "SIGUSR1",
+		"pid":         st.PID,
+		"active_jobs": len(st.Active),
 	})
 }

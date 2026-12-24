@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nieyuanhong/mb/internal/protocol"
+	"github.com/nieyuanhong/mb/internal/worker"
 )
 
 const (
@@ -119,13 +120,19 @@ func isLocalTestPool(pool string) bool {
 
 // runLocalTestScript executes a test script locally without streaming to a file.
 func runLocalTestScript(ctx context.Context, cwd string, req protocol.TestRunRequest) protocol.TestRunResponse {
-	return runLocalTestScriptStream(ctx, cwd, req, "")
+	return runLocalTestScriptWithGuard(ctx, cwd, req, "", nil)
 }
 
 // runLocalTestScriptStream executes a test script locally inside an ephemeral temp directory.
 // When logPath is non-empty, it writes MB_JOB_START immediately, streams stdout/stderr live
 // to logPath as bytes arrive (enabling incremental view_file tailing), and appends MB_JOB_END on exit.
 func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
+	return runLocalTestScriptWithGuard(ctx, cwd, req, logPath, nil)
+}
+
+// runLocalTestScriptWithGuard runs a local test script with process-group isolation (Setpgid),
+// optional cgroup v2 PID admission backpressure, and zero-fork EAGAIN/hard-pressure PGID reaping.
+func runLocalTestScriptWithGuard(ctx context.Context, cwd string, req protocol.TestRunRequest, logPath string, guard *localJobGuard) protocol.TestRunResponse {
 	start := time.Now()
 
 	var logFile *os.File
@@ -185,6 +192,17 @@ func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.Test
 		}, false)
 	}
 
+	// Zero-fork PID admission backpressure BEFORE opening log or forking any subprocess.
+	if guard != nil {
+		if busyMsg := guard.checkAdmission(); busyMsg != "" {
+			return protocol.TestRunResponse{
+				OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: actualSHA,
+				Status: "busy", ExitCode: 429, Error: busyMsg,
+				StartedAt: start.Unix(), FinishedAt: time.Now().Unix(),
+			}
+		}
+	}
+
 	openLog(actualSHA)
 
 	timeoutSec := clampTestTimeout("local", req.Timeout)
@@ -212,7 +230,8 @@ func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.Test
 		}, false)
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
+	runCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	cmd, err := buildLocalTestCmd(runCtx, ext, scriptPath, req.Args)
@@ -227,6 +246,8 @@ func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.Test
 		cmd.Dir = cwd
 	}
 	cmd.Env = sanitizeLocalTestEnv(os.Environ())
+	worker.ConfigureLocalCmd(cmd)
+
 	streamW := &localStreamWriter{
 		file: logFile,
 		max:  localTestMaxOutputBytes,
@@ -234,7 +255,46 @@ func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.Test
 	cmd.Stdout = streamW
 	cmd.Stderr = streamW
 
-	runErr := cmd.Run()
+	if startErr := cmd.Start(); startErr != nil {
+		if worker.IsEAGAIN(startErr) {
+			if guard != nil {
+				guard.ReapVictim("eagain", time.Now())
+			}
+			// Close partial log without writing MB_JOB_END so watcher retries cleanly.
+			if logFile != nil {
+				_ = logFile.Close()
+				logFile = nil
+			}
+			return protocol.TestRunResponse{
+				OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: actualSHA,
+				Status: "busy", ExitCode: 429, Error: "local busy: fork/exec EAGAIN (cgroup PID pressure): " + startErr.Error(),
+				DurationMs: time.Since(start).Milliseconds(),
+				StartedAt:  start.Unix(), FinishedAt: time.Now().Unix(),
+			}
+		}
+		return finishLog(protocol.TestRunResponse{
+			OK: false, JobID: req.JobID, Node: "local", Filename: req.Filename, SHA256: actualSHA,
+			Status: "failed", ExitCode: 1, Error: startErr.Error(),
+			DurationMs: time.Since(start).Milliseconds(),
+			StartedAt:  start.Unix(), FinishedAt: time.Now().Unix(),
+		}, false)
+	}
+
+	var tracked *trackedLocalJob
+	if guard != nil && cmd.Process != nil {
+		tracked = &trackedLocalJob{
+			JobID:     req.JobID,
+			Filename:  req.Filename,
+			PGID:      cmd.Process.Pid,
+			StartedAt: start,
+			Deadline:  deadline,
+			Cancel:    cancel,
+		}
+		guard.Register(tracked)
+		defer guard.Unregister(req.JobID)
+	}
+
+	runErr := cmd.Wait()
 	finished := time.Now()
 	durMs := finished.Sub(start).Milliseconds()
 
@@ -242,7 +302,12 @@ func runLocalTestScriptStream(ctx context.Context, cwd string, req protocol.Test
 	status := "ok"
 	errMsg := ""
 	ok := true
-	if runErr != nil {
+	if tracked != nil && tracked.Reaped.Load() {
+		ok = false
+		status = "reaped"
+		exitCode = 137
+		errMsg = fmt.Sprintf("reaped by mb PID guard (%s)", tracked.ReapReason)
+	} else if runErr != nil {
 		ok = false
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			status = "timeout"

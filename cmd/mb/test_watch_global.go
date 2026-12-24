@@ -25,6 +25,7 @@ const (
 	globalWatchStateFilename = "watch-state.json"
 	globalWatchLogFilename   = "watch.log"
 	maxGlobalWatchParallel   = 8
+	maxPidBackpressureRetry  = 12
 )
 
 // WatchRegistry stores registered project root directories watched by the global daemon.
@@ -65,6 +66,12 @@ type GlobalWatchState struct {
 	StartedAtUnixMs int64                         `json:"started_at_unix_ms,omitempty"`
 	HeartbeatUnixMs int64                         `json:"heartbeat_unix_ms"`
 	Draining        bool                          `json:"draining,omitempty"`
+	PidsCurrent     int64                         `json:"pids_current,omitempty"`
+	PidsMax         int64                         `json:"pids_max,omitempty"`
+	PidsUsedPct     float64                       `json:"pids_used_pct,omitempty"`
+	MaxPidsPct      float64                       `json:"max_pids_pct,omitempty"`
+	HardPidsPct     float64                       `json:"hard_pids_pct,omitempty"`
+	ReapedCount     int64                         `json:"reaped_count,omitempty"`
 	Projects        []GlobalWatchedProject        `json:"projects"`
 	Active          map[string]TestWatchActiveJob `json:"active"`
 }
@@ -310,6 +317,8 @@ type globalTestWatcher struct {
 	notifier        *dirNotifier
 	binWatcher      *binaryChangeWatcher
 	reloadCh        <-chan os.Signal
+	reapCh          <-chan os.Signal
+	localGuard      *localJobGuard
 
 	mu         sync.Mutex
 	draining   bool
@@ -492,7 +501,7 @@ func (gw *globalTestWatcher) loadProjectRuntime(rootDir, bindingPath string) (*w
 			effWeight:  effWeight,
 			keyPrefix:  repoBase + "/local/",
 			dispatchFn: func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
-				return runLocalTestScriptStream(ctx, rootDir, req, logPath)
+				return runLocalTestScriptWithGuard(ctx, rootDir, req, logPath, gw.localGuard)
 			},
 			seen:      make(map[string]fileStabilityEntry),
 			completed: make(map[string]bool),
@@ -606,7 +615,7 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 	if effScan <= 0 {
 		effScan = gw.scanMs
 	}
-	return GlobalWatchState{
+	st := GlobalWatchState{
 		PID:             os.Getpid(),
 		Version:         version.Version,
 		ReportFormat:    watchReportFormatNotice,
@@ -620,6 +629,18 @@ func (gw *globalTestWatcher) snapshotState() GlobalWatchState {
 		Projects:        projs,
 		Active:          activeCopy,
 	}
+	if gw.localGuard != nil {
+		snap := gw.localGuard.sample()
+		if snap.PidsValid {
+			st.PidsCurrent = snap.PidsCurrent
+			st.PidsMax = snap.PidsMax
+			st.PidsUsedPct = float64(int(snap.PidsUsedPct*10+0.5)) / 10.0
+		}
+		st.MaxPidsPct = gw.localGuard.maxPidsPct
+		st.HardPidsPct = gw.localGuard.hardPidsPct
+		st.ReapedCount = gw.localGuard.ReapedCount()
+	}
+	return st
 }
 
 func (gw *globalTestWatcher) flushState() {
@@ -750,7 +771,11 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 			continue
 		}
 		if rr, hasRetry := ch.retries[jobID]; hasRetry {
-			if rr.count >= maxTransientRetries || time.Now().Before(rr.nextTry) {
+			limit := maxTransientRetries
+			if isLocalTestPool(ch.pool) {
+				limit = maxPidBackpressureRetry
+			}
+			if rr.count >= limit || time.Now().Before(rr.nextTry) {
 				gw.mu.Unlock()
 				continue
 			}
@@ -814,7 +839,11 @@ func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChann
 		rr.count++
 		rr.nextTry = time.Now().Add(transientRetryCooldown)
 		ch.retries[jobID] = rr
-		if rr.count >= maxTransientRetries && !hasCompletedLogFile(reportPath, jobID, shaHex) {
+		limit := maxTransientRetries
+		if isLocalTestPool(ch.pool) && resp.Status == "busy" {
+			limit = maxPidBackpressureRetry
+		}
+		if rr.count >= limit && !hasCompletedLogFile(reportPath, jobID, shaHex) {
 			_ = writeLogReportAtomic(reportPath, ch.pool, resp)
 		}
 	} else {
@@ -936,6 +965,11 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 			if gw.beginDrain("SIGHUP") {
 				return true
 			}
+		case <-gw.reapCh:
+			if gw.localGuard != nil {
+				gw.localGuard.ReapVictim("signal_usr1", time.Now())
+				gw.flushState()
+			}
 		case evDir := <-notifyCh:
 			if gw.isDraining() {
 				if gw.activeCount() == 0 {
@@ -961,6 +995,9 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 			}
 			armPending(gw.scanOnce(ctx))
 		case <-hbTicker.C:
+			if gw.localGuard != nil {
+				gw.localGuard.CheckHeartbeatPressure(time.Now())
+			}
 			if !gw.isDraining() {
 				gw.syncRegistry()
 				if nextScan := gw.computeEffectiveScanMs(); nextScan != gw.effectiveScanMs {

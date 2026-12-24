@@ -108,6 +108,9 @@ type PingResponse struct {
 	MemUsedPct         float64  `json:"mem_used_pct,omitempty"`
 	MemAvailMB         int64    `json:"mem_avail_mb,omitempty"`
 	Load1              float64  `json:"load_1,omitempty"`
+	PidsCurrent        int64    `json:"pids_current,omitempty"`
+	PidsMax            int64    `json:"pids_max,omitempty"`
+	PidsUsedPct        float64  `json:"pids_used_pct,omitempty"`
 }
 
 // HTTPLocalRequest is the body for Kind == "http_local" (whitelisted local services like app-api/metrics).
