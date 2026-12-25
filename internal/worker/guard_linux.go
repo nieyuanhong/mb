@@ -261,9 +261,24 @@ func (w *Worker) handleGuard(raw json.RawMessage) (protocol.GuardResponse, func(
 		}
 		return resp, postReply
 
+	case "purge":
+		purged, _, msg := purgeRunawayProcs(procRoot, os.Getpid(), os.Getuid(), w.ballastPIDSet(), req.Match, req.DryRun)
+		resp.TopProcs = purged
+		resp.Triggered = !req.DryRun && len(purged) > 0
+		resp.Message = msg
+		if !req.DryRun {
+			after := w.sampleResources()
+			resp.PidsValid = after.PidsValid
+			resp.PidsCurrent = after.PidsCurrent
+			resp.PidsMax = after.PidsMax
+			resp.PidsUsedPct = float64(int(after.PidsUsedPct*10+0.5)) / 10.0
+		}
+		resp.DurationMs = time.Since(start).Milliseconds()
+		return resp, nil
+
 	default:
 		resp.OK = false
-		resp.Error = "unsupported guard action (use status, kill, release_ballast, reset): " + action
+		resp.Error = "unsupported guard action (use status, kill, release_ballast, purge, reset): " + action
 		resp.DurationMs = time.Since(start).Milliseconds()
 		return resp, nil
 	}

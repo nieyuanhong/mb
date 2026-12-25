@@ -41,7 +41,7 @@ func cmdGuardRemote(args []string) {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") && action == "" {
 			switch strings.ToLower(a) {
-			case "status", "kill", "reset", "release-ballast", "release_ballast":
+			case "status", "kill", "reset", "purge", "release-ballast", "release_ballast":
 				action = strings.ReplaceAll(strings.ToLower(a), "-", "_")
 				continue
 			}
@@ -49,7 +49,7 @@ func cmdGuardRemote(args []string) {
 		flagArgs = append(flagArgs, a)
 		if (a == "-to" || a == "--to" || a == "-pid" || a == "--pid" || a == "-sig" || a == "--sig" ||
 			a == "-key" || a == "--key" || a == "-relay" || a == "--relay" || a == "-token" || a == "--token" ||
-			a == "-timeout" || a == "--timeout") && i+1 < len(args) {
+			a == "-timeout" || a == "--timeout" || a == "-match" || a == "--match") && i+1 < len(args) {
 			i++
 			flagArgs = append(flagArgs, args[i])
 		}
@@ -60,7 +60,8 @@ func cmdGuardRemote(args []string) {
 	pid := fs.Int("pid", 0, "Target PID (or PGID with -pgid) for action=kill")
 	pgid := fs.Bool("pgid", false, "Signal entire process group (-pid) for action=kill")
 	sig := fs.String("sig", "TERM", "Signal for action=kill: TERM or KILL")
-	dryRun := fs.Bool("dry-run", false, "Check PID 1 gates without sending SIGTERM for action=reset")
+	dryRun := fs.Bool("dry-run", false, "Check gates/targets without signaling for action=reset|purge")
+	match := fs.String("match", "", "Optional comm/cmdline substring filter for action=purge")
 	asJSON := fs.Bool("json", false, "Output raw JSON")
 	keyHex := fs.String("key", "", "Optional explicit 64-hex queue key")
 	relayURL := fs.String("relay", "", "Override relay URL (single endpoint)")
@@ -84,6 +85,7 @@ func cmdGuardRemote(args []string) {
 		PGID:   *pgid,
 		Signal: *sig,
 		DryRun: *dryRun,
+		Match:  *match,
 	}
 
 	key, err := resolveQueueKey(*to, *keyHex)

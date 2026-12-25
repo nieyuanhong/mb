@@ -298,6 +298,7 @@ type GuardRequest struct {
 	PGID   bool   `json:"pgid,omitempty"`    // kill process group (-pid)
 	Signal string `json:"signal,omitempty"`  // "TERM" (default) or "KILL"
 	DryRun bool   `json:"dry_run,omitempty"` // for action=="reset": check gates without signaling PID 1
+	Match  string `json:"match,omitempty"`   // optional substring filter for action=="purge"
 }
 
 // GuardProcInfo summarizes a live process discovered via zero-fork /proc scan.
