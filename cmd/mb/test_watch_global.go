@@ -382,9 +382,14 @@ type globalTestWatcher struct {
 	draining   bool
 	active     map[string]TestWatchActiveJob
 	lastActive time.Time
-	sem        chan struct{}
-	asyncSem   chan struct{}
-	wg         sync.WaitGroup
+	startupHorizon time.Duration
+	gcTTL          time.Duration
+	lastGCTime     time.Time
+	ledger         *completedLedger
+	slotFreed      chan struct{}
+	sem            chan struct{}
+	asyncSem       chan struct{}
+	wg             sync.WaitGroup
 }
 
 func diagnoseMissingBinding(rootDir, bindingPath string) string {
@@ -762,6 +767,37 @@ func (gw *globalTestWatcher) scanDirEvent(ctx context.Context, ev dirNotifyEvent
 	return hasPending
 }
 
+func (gw *globalTestWatcher) notifySlotFreed() {
+	if gw.slotFreed == nil {
+		return
+	}
+	select {
+	case gw.slotFreed <- struct{}{}:
+	default:
+	}
+}
+
+func (gw *globalTestWatcher) runChannelGC() {
+	if gw.gcTTL <= 0 && gw.cfgDir == "" {
+		return
+	}
+	now := time.Now()
+	totalScripts, totalSymlinks := 0, 0
+	for _, rt := range gw.projects {
+		for _, ch := range rt.allChannels() {
+			reportsDir := filepath.Join(ch.testDir, testReportsSubdir)
+			rs, rl := gcExpiredChannelFiles(ch.testDir, reportsDir, gw.ledger, gw.gcTTL, now)
+			totalScripts += rs
+			totalSymlinks += rl
+		}
+	}
+	gw.lastGCTime = now
+	if totalScripts > 0 || totalSymlinks > 0 {
+		fmt.Fprintf(os.Stderr, "[mb test watch global] gc cleaned expired_scripts=%d dangling_symlinks=%d\n",
+			totalScripts, totalSymlinks)
+	}
+}
+
 func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel, immediate bool) bool {
 	entries, err := os.ReadDir(ch.testDir)
 	if err != nil {
@@ -770,6 +806,18 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 	present := make(map[string]struct{}, len(entries))
 	reportsDir := filepath.Join(ch.testDir, testReportsSubdir)
 	hasPending := false
+	skippedHistorical := 0
+
+	var startupCutoff time.Time
+	if gw.startupHorizon > 0 && gw.startedAtUnixMs > 0 {
+		startupCutoff = time.UnixMilli(gw.startedAtUnixMs).Add(-gw.startupHorizon)
+	}
+
+	type scanCandidate struct {
+		name    string
+		modUnix int64
+	}
+	var candidates []scanCandidate
 
 	for _, ent := range entries {
 		if ent.IsDir() {
@@ -791,13 +839,20 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 
 		prev, ok := ch.seen[name]
 		modUnix := info.ModTime().UnixNano()
+		if !ok && !startupCutoff.IsZero() && info.ModTime().Before(startupCutoff) {
+			// Cold-start historical cutoff: mark pre-existing old scripts done without replaying.
+			ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: true, done: true}
+			skippedHistorical++
+			continue
+		}
 		if !ok || prev.size != info.Size() || prev.modUnix != modUnix {
 			if !immediate {
 				ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: false, done: false}
 				hasPending = true
 				continue
 			}
-			ch.seen[name] = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: true, done: false}
+			prev = fileStabilityEntry{size: info.Size(), modUnix: modUnix, stable: true, done: false}
+			ch.seen[name] = prev
 		}
 		if prev.done {
 			continue
@@ -806,6 +861,29 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 			prev.stable = true
 			ch.seen[name] = prev
 		}
+		candidates = append(candidates, scanCandidate{name: name, modUnix: modUnix})
+	}
+
+	if skippedHistorical > 0 {
+		fmt.Fprintf(os.Stderr, "[mb test watch global] startup-horizon skipped %d historical script(s) in %s\n",
+			skippedHistorical, ch.testDir)
+	}
+
+	// Newest-first (LIFO) scheduling so freshly written scripts are never starved by backlog.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].modUnix != candidates[j].modUnix {
+			return candidates[i].modUnix > candidates[j].modUnix
+		}
+		return candidates[i].name > candidates[j].name
+	})
+
+	dispatched := 0
+	for _, cand := range candidates {
+		if gw.isDraining() {
+			break
+		}
+		name := cand.name
+		prev := ch.seen[name]
 
 		fullPath := filepath.Join(ch.testDir, name)
 		content, err := os.ReadFile(fullPath)
@@ -815,7 +893,11 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 		sum := sha256.Sum256(content)
 		shaHex := hex.EncodeToString(sum[:])
 		jobID := computeTestJobID(name, shaHex)
-		if _, _, ok := readCompletedReport(reportsDir, jobID, shaHex); ok {
+
+		if (gw.ledger != nil && gw.ledger.Has(jobID, shaHex)) || func() bool {
+			_, _, ok := readCompletedReport(reportsDir, jobID, shaHex)
+			return ok
+		}() {
 			prev.done = true
 			ch.seen[name] = prev
 			continue
@@ -844,8 +926,36 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 				continue
 			}
 		}
+		gw.mu.Unlock()
+
 		_, isAsync := parseLocalScriptDirectives(content)
 		isLocalAsync := isLocalTestPool(ch.pool) && isAsync
+		slotSem := gw.sem
+		if isLocalAsync && gw.asyncSem != nil {
+			slotSem = gw.asyncSem
+		}
+
+		// Non-blocking slot acquisition BEFORE adding to gw.active or gw.wg:
+		// keeps active strictly bounded (<= sem+asyncSem), avoids state thrashing,
+		// preserves newest-first priority on slot release, and makes -restart drain instant.
+		select {
+		case slotSem <- struct{}{}:
+		default:
+			hasPending = true
+			continue
+		}
+
+		gw.mu.Lock()
+		if gw.draining {
+			gw.mu.Unlock()
+			<-slotSem
+			break
+		}
+		if _, running := gw.active[activeKey]; running || ch.completed[jobID] {
+			gw.mu.Unlock()
+			<-slotSem
+			continue
+		}
 		gw.active[activeKey] = TestWatchActiveJob{
 			Filename:  name,
 			SHA256:    shaHex,
@@ -855,9 +965,13 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 		gw.lastActive = time.Now()
 		gw.mu.Unlock()
 
-		gw.flushState()
+		dispatched++
 		gw.wg.Add(1)
-		go gw.runChannelJob(ctx, ch, activeKey, jobID, name, shaHex, content, reportPath)
+		go gw.runChannelJob(ctx, ch, activeKey, jobID, name, shaHex, content, reportPath, slotSem)
+	}
+
+	if dispatched > 0 {
+		gw.flushState()
 	}
 
 	for name := range ch.seen {
@@ -868,23 +982,13 @@ func (gw *globalTestWatcher) scanChannel(ctx context.Context, ch *watchedChannel
 	return hasPending
 }
 
-func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChannel, activeKey, jobID, filename, shaHex string, content []byte, reportPath string) {
+func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChannel, activeKey, jobID, filename, shaHex string, content []byte, reportPath string, slotSem chan struct{}) {
 	defer gw.wg.Done()
+	defer func() {
+		<-slotSem
+		gw.notifySlotFreed()
+	}()
 	_, isAsync := parseLocalScriptDirectives(content)
-	slotSem := gw.sem
-	if isLocalTestPool(ch.pool) && isAsync && gw.asyncSem != nil {
-		slotSem = gw.asyncSem
-	}
-	select {
-	case slotSem <- struct{}{}:
-		defer func() { <-slotSem }()
-	case <-ctx.Done():
-		gw.mu.Lock()
-		delete(gw.active, activeKey)
-		gw.mu.Unlock()
-		gw.flushState()
-		return
-	}
 
 	req := protocol.TestRunRequest{
 		JobID:      jobID,
@@ -924,6 +1028,9 @@ func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChann
 			_ = writeLogReportAtomic(reportPath, ch.pool, resp)
 		}
 		ch.completed[jobID] = true
+		if gw.ledger != nil {
+			gw.ledger.Record(jobID, shaHex, resp.FinishedAt)
+		}
 	}
 	terminal := !(resp.Status == "busy" || resp.Status == "error") || (ch.retries[jobID].count >= maxPidBackpressureRetry)
 	if isLocalTestPool(ch.pool) && isAsync && terminal {
@@ -946,7 +1053,6 @@ func (gw *globalTestWatcher) runChannelJob(ctx context.Context, ch *watchedChann
 
 	gw.flushState()
 }
-
 func (gw *globalTestWatcher) activeCount() int {
 	gw.mu.Lock()
 	defer gw.mu.Unlock()
@@ -1006,6 +1112,18 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 	if gw.asyncSem == nil {
 		gw.asyncSem = make(chan struct{}, maxGlobalAsyncParallel)
 	}
+	if gw.slotFreed == nil {
+		gw.slotFreed = make(chan struct{}, 1)
+	}
+	if gw.startupHorizon == 0 {
+		gw.startupHorizon = resolveStartupHorizon()
+	}
+	if gw.gcTTL == 0 {
+		gw.gcTTL = resolveWatchGCTTL()
+	}
+	if gw.ledger == nil {
+		gw.ledger = newCompletedLedger(gw.cfgDir)
+	}
 	gw.notifier, gw.useInotify = newDirNotifier()
 	defer func() {
 		if gw.notifier != nil {
@@ -1014,6 +1132,7 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 	}()
 
 	gw.syncRegistry()
+	gw.runChannelGC()
 	gw.effectiveScanMs = gw.computeEffectiveScanMs()
 	gw.flushState()
 	defer func() {
@@ -1072,6 +1191,14 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 				continue
 			}
 			armPending(gw.scanDirEvent(ctx, evDir))
+		case <-gw.slotFreed:
+			if gw.isDraining() {
+				if gw.activeCount() == 0 {
+					return true
+				}
+				continue
+			}
+			armPending(gw.scanOnce(ctx))
 		case <-pendingTimer.C:
 			if gw.isDraining() {
 				if gw.activeCount() == 0 {
@@ -1094,6 +1221,9 @@ func (gw *globalTestWatcher) Run(ctx context.Context) (shouldReload bool) {
 			}
 			if !gw.isDraining() {
 				gw.syncRegistry()
+				if time.Since(gw.lastGCTime) >= time.Hour {
+					gw.runChannelGC()
+				}
 				if nextScan := gw.computeEffectiveScanMs(); nextScan != gw.effectiveScanMs {
 					gw.effectiveScanMs = nextScan
 					scanTicker.Reset(time.Duration(nextScan) * time.Millisecond)
