@@ -384,8 +384,10 @@ type globalTestWatcher struct {
 	lastActive time.Time
 	startupHorizon time.Duration
 	gcTTL          time.Duration
-	lastGCTime     time.Time
-	ledger         *completedLedger
+	lastGCTime       time.Time
+	ledger           *completedLedger
+	bindingSnapshots map[string]TestBinding
+	lastHealAttempt  map[string]time.Time
 	slotFreed      chan struct{}
 	sem            chan struct{}
 	asyncSem       chan struct{}
@@ -459,6 +461,9 @@ func (gw *globalTestWatcher) syncRegistry() {
 		}
 	}
 
+	if gw.bindingSnapshots == nil {
+		gw.bindingSnapshots = loadWatchBindingsCache(gw.cfgDir)
+	}
 	if regChanged {
 		gw.regLoaded = true
 		roots, _ := loadWatchRegistry(gw.cfgDir)
@@ -488,8 +493,14 @@ func (gw *globalTestWatcher) syncRegistry() {
 		bindingPath := filepath.Join(root, defaultTestBindingFile)
 		bst, sErr := os.Stat(bindingPath)
 		if sErr != nil {
-			gw.markDegraded(root, diagnoseMissingBinding(root, bindingPath))
-			continue
+			reason := diagnoseMissingBinding(root, bindingPath)
+			if reason == "missing_binding_file" && gw.tryAutoHealMissingBinding(root, bindingPath) {
+				bst, sErr = os.Stat(bindingPath)
+			}
+			if sErr != nil {
+				gw.markDegraded(root, reason)
+				continue
+			}
 		}
 		mod := bst.ModTime().UnixNano()
 		gw.mu.Lock()
@@ -500,10 +511,25 @@ func (gw *globalTestWatcher) syncRegistry() {
 			continue
 		}
 		if rt, ok := gw.loadProjectRuntime(root, bindingPath); ok {
+			needSaveCache := false
 			gw.mu.Lock()
 			gw.projects[root] = rt
 			delete(gw.degraded, root)
+			if gw.bindingSnapshots == nil {
+				gw.bindingSnapshots = make(map[string]TestBinding)
+			}
+			if prev, had := gw.bindingSnapshots[root]; !had || !testBindingsEqual(prev, rt.binding) {
+				gw.bindingSnapshots[root] = rt.binding
+				needSaveCache = true
+			}
+			snapCopy := make(map[string]TestBinding, len(gw.bindingSnapshots))
+			for k, v := range gw.bindingSnapshots {
+				snapCopy[k] = v
+			}
 			gw.mu.Unlock()
+			if needSaveCache && gw.cfgDir != "" {
+				_ = saveWatchBindingsCacheAtomic(gw.cfgDir, snapCopy)
+			}
 			if wasDegraded {
 				fmt.Fprintf(os.Stderr, "[mb test watch global] project recovered: %s (pool=%s dir=%s)\n", root, rt.primary.pool, rt.primary.relDir)
 			}
