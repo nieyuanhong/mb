@@ -247,8 +247,7 @@ func gcExpiredChannelFiles(testDir, reportsDir string, ledger *completedLedger, 
 		_ = os.Remove(fullPath)
 		_ = os.Remove(filepath.Join(reportsDir, jobID+".log"))
 		_ = os.Remove(filepath.Join(reportsDir, jobID+".json"))
-		base := strings.TrimSuffix(name, filepath.Ext(name))
-		symPath := filepath.Join(reportsDir, base+".log")
+		symPath := latestLogSymlinkPath(reportsDir, name)
 		if target, err := os.Readlink(symPath); err == nil && target == jobID+".log" {
 			_ = os.Remove(symPath)
 		}

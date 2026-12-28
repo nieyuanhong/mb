@@ -174,6 +174,11 @@ func resolveTestDir(rootDir, configuredDir string) string {
 	return filepath.Join(rootDir, configuredDir)
 }
 
+const (
+	maxTestStemLen     = 180
+	preserveStemSuffix = 16
+)
+
 func computeTestStem(filename string) string {
 	base := strings.TrimSuffix(filename, filepath.Ext(filename))
 	stem := nonSafeJobIDChars.ReplaceAllString(base, "-")
@@ -181,10 +186,17 @@ func computeTestStem(filename string) string {
 	if stem == "" {
 		stem = "test"
 	}
-	if len(stem) > 48 {
-		stem = stem[:48]
+	if len(stem) > maxTestStemLen {
+		headLen := maxTestStemLen - preserveStemSuffix - 2
+		stem = stem[:headLen] + "--" + stem[len(stem)-preserveStemSuffix:]
 	}
 	return stem
+}
+
+// latestLogSymlinkPath returns the canonical .reports/<stem>.log symlink path
+// shared by both symlink creation and paired TTL GC.
+func latestLogSymlinkPath(reportsDir, filename string) string {
+	return filepath.Join(reportsDir, computeTestStem(filename)+".log")
 }
 
 func computeTestJobID(filename, shaHex string) string {
