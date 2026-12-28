@@ -120,7 +120,7 @@ func updateLatestLogSymlink(logPath, filename string) {
 		return
 	}
 	dir := filepath.Dir(logPath)
-	linkPath := filepath.Join(dir, computeTestStem(filename)+".log")
+	linkPath := latestLogSymlinkPath(dir, filename)
 	if filepath.Clean(linkPath) == filepath.Clean(logPath) {
 		return
 	}
