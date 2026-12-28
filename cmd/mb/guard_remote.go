@@ -128,6 +128,13 @@ func cmdGuardRemote(args []string) {
 	if gr.PID1Comm != "" {
 		fmt.Printf("PID1: comm=%s sigterm_caught=%v target_safe=%v\n", gr.PID1Comm, gr.PID1SigtermOK, gr.PID1TargetSafe)
 	}
+	if gr.ShellSockOK != nil {
+		if *gr.ShellSockOK {
+			fmt.Printf("SHELL_SOCK: ok (%s)\n", gr.ShellSockPath)
+		} else {
+			fmt.Printf("SHELL_SOCK: MISSING (%s) -- container tools unreachable, run 'mb guard -to %s reset'\n", gr.ShellSockPath, gr.Node)
+		}
+	}
 	if len(gr.TopProcs) > 0 {
 		fmt.Printf("TOP_PROCS (by threads):\n")
 		for _, p := range gr.TopProcs {

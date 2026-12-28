@@ -21,6 +21,8 @@ import (
 
 const (
 	defaultPID1AllowedComm         = "shell_wrapper.p"
+	defaultShellSockPath           = "/tmp/shell.sock"
+	defaultShellSockStrikes        = 2
 	defaultPID1ZombiePct           = 85
 	defaultPID1MinFree             = 200
 	defaultPID1MinFreeZombiePct    = 65
@@ -66,7 +68,9 @@ type pid1CircuitBreaker struct {
 
 	procRoot    string
 	stateFile   string
-	disableFile string
+	disableFile      string
+	shellSockPath    string
+	shellSockStrikes int
 
 	sampler       func() worker.ResourceSnapshot
 	zombieCounter func() (total int, ppid1 int)
@@ -77,7 +81,9 @@ type pid1CircuitBreaker struct {
 	mu              sync.Mutex
 	strikes         int
 	prevPPID1       int
-	lastWarnEpoch   int64
+	lastWarnEpoch        int64
+	shellSockSeen        bool
+	shellSockMissStrikes int
 }
 
 func envBoolDefault(keys []string, fallback bool) bool {
@@ -139,6 +145,8 @@ func newPID1CircuitBreaker() *pid1CircuitBreaker {
 		procRoot:         "/proc",
 		stateFile:        envStringDefault([]string{"MB_PID1_STATE_FILE"}, defaultPID1CachePath("spark-pid1-reset.state")),
 		disableFile:      envStringDefault([]string{"MB_PID1_DISABLE_FILE"}, defaultPID1CachePath("spark-pid1-reset.disable")),
+		shellSockPath:    envStringDefault([]string{"MB_SHELL_SOCK_PATH"}, defaultShellSockPath),
+		shellSockStrikes: envIntDefault([]string{"MB_SHELL_SOCK_STRIKES"}, defaultShellSockStrikes),
 		sampler:          worker.SampleSystemResources,
 		zombieCounter:    countZombiesSnapshot,
 		nowFn:            time.Now,
@@ -322,7 +330,7 @@ func (cb *pid1CircuitBreaker) AttemptReset(mode string, snap worker.ResourceSnap
 		return false, reason
 	}
 
-	if mode == "auto" {
+	if mode == "auto" || strings.HasPrefix(mode, "auto_") {
 		if !cb.autoReset {
 			return false, "auto_reset_disabled"
 		}
@@ -410,6 +418,49 @@ func (cb *pid1CircuitBreaker) EvaluateAutoTick(snap worker.ResourceSnapshot, ppi
 	return false, "ok"
 }
 
+// checkShellSock returns true if cb.shellSockPath exists and is a Unix domain socket.
+func (cb *pid1CircuitBreaker) checkShellSock() bool {
+	if strings.TrimSpace(cb.shellSockPath) == "" {
+		return false
+	}
+	info, err := os.Lstat(cb.shellSockPath)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSocket != 0
+}
+
+// EvaluateShellSockTick monitors the sandbox shell daemon Unix socket (e.g. /tmp/shell.sock).
+// Fail-closed: it only triggers an L4 PID 1 reset if the socket was previously observed
+// healthy in this process and subsequently disappears for shellSockStrikes consecutive ticks.
+func (cb *pid1CircuitBreaker) EvaluateShellSockTick(snap worker.ResourceSnapshot) (triggered bool, reason string) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	if strings.TrimSpace(cb.shellSockPath) == "" {
+		return false, "disabled"
+	}
+	if cb.checkShellSock() {
+		cb.shellSockSeen = true
+		cb.shellSockMissStrikes = 0
+		return false, "ok"
+	}
+	if !cb.shellSockSeen {
+		return false, "never_seen"
+	}
+	reqStrikes := cb.shellSockStrikes
+	if reqStrikes <= 0 {
+		reqStrikes = defaultShellSockStrikes
+	}
+	cb.shellSockMissStrikes++
+	cb.logThrottled(cb.now().Unix(), fmt.Sprintf("[mb pid guard] WARN: shell socket missing (%s) strike=%d/%d",
+		cb.shellSockPath, cb.shellSockMissStrikes, reqStrikes))
+	if cb.shellSockMissStrikes >= reqStrikes {
+		return cb.AttemptReset("auto_shell_sock_missing", snap, 0)
+	}
+	return false, fmt.Sprintf("shell_sock_missing_strike_%d_of_%d", cb.shellSockMissStrikes, reqStrikes)
+}
+
 // startLockedPID1Monitor runs a dedicated OS-thread-locked L4 monitor goroutine
 // inside mb test watch so it retains an already-allocated OS thread even under
 // extreme cgroup PID pressure.
@@ -418,6 +469,10 @@ func startLockedPID1Monitor(ctx context.Context, guard *localJobGuard) {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+
+		// Seed shell socket baseline on startup so we only auto-reset if a previously
+		// healthy sandbox socket later disappears (fail-closed on non-sandbox hosts).
+		cb.EvaluateShellSockTick(worker.ResourceSnapshot{})
 
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -433,6 +488,7 @@ func startLockedPID1Monitor(ctx context.Context, guard *localJobGuard) {
 				} else {
 					snap = cb.sampler()
 				}
+				cb.EvaluateShellSockTick(snap)
 				if !snap.PidsValid || snap.PidsUsedPct < defaultPID1MonitorHardPidsPct {
 					cb.mu.Lock()
 					cb.strikes = 0
@@ -524,6 +580,8 @@ func cmdGuardStatus(args []string) {
 			"pid1_comm":        comm,
 			"pid1_sigterm_ok":  sigtermOK,
 			"pid1_target_safe": safe,
+			"shell_sock_path":  cb.shellSockPath,
+			"shell_sock_ok":    cb.checkShellSock(),
 			"auto_reset":       cb.autoReset,
 			"disable_file":     cb.disableFile,
 			"disable_present":  disablePresent,
@@ -548,6 +606,13 @@ func cmdGuardStatus(args []string) {
 		fmt.Printf("PIDS: unavailable  ZOMBIES: total=%d ppid1=%d\n", totalZ, ppid1Z)
 	}
 	fmt.Printf("PID1: comm=%s sigterm_caught=%v target_safe=%v (allowed=%s)\n", comm, sigtermOK, safe, cb.allowedComm)
+	if safe {
+		if cb.checkShellSock() {
+			fmt.Printf("SHELL_SOCK: ok (%s)\n", cb.shellSockPath)
+		} else {
+			fmt.Printf("SHELL_SOCK: MISSING (%s) -- container tools unreachable\n", cb.shellSockPath)
+		}
+	}
 	fmt.Printf("AUTO_RESET: %v  disable_file=%v  state_corrupt=%v  hourly=%d/%d  cooldown=%ds\n",
 		cb.autoReset, disablePresent, st.Corrupt, st.WinCount, cb.maxPerHour, cb.cooldownSec)
 }

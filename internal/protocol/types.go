@@ -325,6 +325,8 @@ type GuardResponse struct {
 	PID1Comm       string          `json:"pid1_comm,omitempty"`
 	PID1SigtermOK  bool            `json:"pid1_sigterm_ok,omitempty"`
 	PID1TargetSafe bool            `json:"pid1_target_safe,omitempty"`
+	ShellSockPath  string          `json:"shell_sock_path,omitempty"`
+	ShellSockOK    *bool           `json:"shell_sock_ok,omitempty"`
 	BallastCount   int             `json:"ballast_count,omitempty"`
 	TopProcs       []GuardProcInfo `json:"top_procs,omitempty"`
 	Triggered      bool            `json:"triggered,omitempty"`
