@@ -23,6 +23,7 @@ import (
 
 const (
 	guardDefaultAllowedPID1Comm = "shell_wrapper.p"
+	guardDefaultShellSockPath   = "/tmp/shell.sock"
 	guardSigTermBitMask         = uint64(1) << (15 - 1) // SIGTERM (15) -> 0x4000
 	guardMaxBallast             = 16
 	guardDefaultTopProcs        = 10
@@ -176,6 +177,15 @@ func (w *Worker) handleGuard(raw json.RawMessage) (protocol.GuardResponse, func(
 		PID1SigtermOK:  sigtermOK,
 		PID1TargetSafe: safe,
 		BallastCount:   w.ballastCount(),
+	}
+	if safe {
+		sockPath := strings.TrimSpace(os.Getenv("MB_SHELL_SOCK_PATH"))
+		if sockPath == "" {
+			sockPath = guardDefaultShellSockPath
+		}
+		sockOK := inspectShellSock(sockPath)
+		resp.ShellSockPath = sockPath
+		resp.ShellSockOK = &sockOK
 	}
 
 	switch action {
@@ -440,4 +450,16 @@ func drainFUSEZeroFork(procRoot string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// inspectShellSock verifies without forking that path exists and is a Unix domain socket.
+func inspectShellSock(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSocket != 0
 }
