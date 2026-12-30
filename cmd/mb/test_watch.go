@@ -30,7 +30,7 @@ const (
 	minWatchScanMs          = 10
 	maxWatchScanMs          = 2000
 	defaultWatchHeartbeatMs = 1000
-	defaultWatchIdle        = 15 * time.Minute
+	defaultWatchIdle        = 0
 	watchFreshnessWindowMs  = 5000
 	transientRetryCooldown  = 5 * time.Second
 	maxTransientRetries     = 3
@@ -360,7 +360,7 @@ func cmdTestWatch(args []string) {
 	heartbeatMs := fs.Int("heartbeat-ms", defaultWatchHeartbeatMs, "State file heartbeat interval in ms (250..5000)")
 	timeoutSec := fs.Int("timeout", 0, "Override per-script timeout seconds (1..120)")
 	weight := fs.String("weight", "", "Override task weight (light|normal|heavy)")
-	idle := fs.Duration("idle", defaultWatchIdle, "Auto-exit after idle duration (default 15m; 0 = run until stopped)")
+	idle := fs.Duration("idle", defaultWatchIdle, "Auto-exit after idle duration (default 0 = run until stopped; e.g. 15m)")
 	daemon := fs.Bool("daemon", false, "Detach into background (Setsid) and return immediately once state file is live")
 	restart := fs.Bool("restart", false, "Gracefully reload the running global watcher (drains active jobs; starts one if not running)")
 	statusFlag := fs.Bool("status", false, "Print current global watcher status, channels, and active/degraded projects")
