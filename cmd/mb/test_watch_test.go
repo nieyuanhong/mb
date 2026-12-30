@@ -1101,3 +1101,9 @@ func TestReportLatestLogSymlink(t *testing.T) {
 		t.Fatalf("flow_merge.log clobbered: %q (err=%v)", tgt, err)
 	}
 }
+
+func TestDefaultWatchIdleIsPermanent(t *testing.T) {
+	if defaultWatchIdle != 0 {
+		t.Fatalf("expected defaultWatchIdle == 0 (run until stopped), got %v", defaultWatchIdle)
+	}
+}

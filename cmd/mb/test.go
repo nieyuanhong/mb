@@ -61,7 +61,7 @@ func testUsage() {
 Usage:
   mb test bind   -pool <queue|local> [-dir tests/rightnow] [-add-channel <node|dir=pool>] [-remove-channel <dir|pool>] [-timeout 60] [-weight normal] [-no-ping]
                  Bind current project to a default pool and optional extra device channels (writes .mb-test-binding.json)
-  mb test watch  [-daemon] [-status] [-restart] [-single] [-scan-ms 150] [-timeout 60] [-weight normal] [-idle 15m]
+  mb test watch  [-daemon] [-status] [-restart] [-single] [-scan-ms 150] [-timeout 60] [-weight normal] [-idle 0]
                  Global single-daemon watcher for all bound projects (auto-registered via bind), or -single for current project only
   mb test wait   [-timeout 60] [-weight normal] [-force] [-json]
                  Idempotently reconcile tests/rightnow/ -> bound pool and write .reports/<job_id>.log (never pass script filenames)
