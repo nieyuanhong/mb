@@ -51,6 +51,7 @@ type CoordinatorConfig struct {
 // Coordinator manages Primary/Standby mode with request-driven instant failover and transparent forwarding.
 type Coordinator struct {
 	broker        *Broker
+	Audit         *AuditLogger
 	role          string
 	primaryURLs   []string
 	primaryToken  string
@@ -110,6 +111,7 @@ func NewCoordinator(broker *Broker, cfg CoordinatorConfig) *Coordinator {
 
 	return &Coordinator{
 		broker:        broker,
+		Audit:         NewAuditLogger(0),
 		role:          role,
 		primaryURLs:   urls,
 		primaryToken:  strings.TrimSpace(cfg.PrimaryToken),
@@ -282,7 +284,8 @@ func (c *Coordinator) probePrimary(ctx context.Context) (string, bool) {
 // Handler returns an HTTP handler wired to this Coordinator (with Bearer auth on /v1/*).
 func (c *Coordinator) Handler(ingressToken string) http.Handler {
 	localSrv := NewServer(c.broker, ingressToken)
-	localHandler := localSrv.Handler()
+	localSrv.Audit = c.Audit
+	localHandler := localSrv.rawHandler()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -367,7 +370,7 @@ func (c *Coordinator) Handler(ingressToken string) http.Handler {
 	})
 
 	mux.HandleFunc("/v1/", forwardOrLocal)
-	return mux
+	return WithSecurityAudit(mux, c.Audit)
 }
 
 func (c *Coordinator) tryForward(w http.ResponseWriter, r *http.Request, bodyBytes []byte) error {

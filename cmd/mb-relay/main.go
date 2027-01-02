@@ -126,7 +126,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Background GC for expired envelopes & stale ephemeral queues
+	// Background GC for expired envelopes, stale ephemeral queues, and rate-limited audit summaries
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -136,6 +136,7 @@ func main() {
 				return
 			case <-ticker.C:
 				broker.GC()
+				coord.Audit.Flush(false)
 			}
 		}
 	}()
@@ -216,6 +217,7 @@ func main() {
 	select {
 	case <-ctx.Done():
 		log.Printf("[mb-relay] shutting down...")
+		coord.Audit.Flush(true)
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		for _, srv := range servers {
