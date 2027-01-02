@@ -188,6 +188,9 @@ Env / ~/.secrets/mailbox.env:
   MB_QUEUE_KEY       Alternative 64-hex direct queue key (if not holding master key)
   MB_FAIL_THRESHOLD  Consecutive real failures before sticky failover (default: 2)
   MB_PROBE_INTERVAL  Seconds between recovery probes when failed over (default: 120)
+  MB_GH_FALLBACK_MODE GitHub Tier-3 policy: guarded (default), beacon-only, or full
+  MB_GH_MAX_JOBS     Max non-exempt GitHub fallback jobs per window in guarded mode (default: 2)
+  MB_GH_WINDOW       Sliding window seconds for MB_GH_MAX_JOBS (default: 600)
 `)
 }
 
@@ -277,8 +280,11 @@ func buildSmartClient(urlFlag, tokFlag string) *client.SmartClient {
 		GHRepo:        ghRepo,
 		GHToken:       ghToken,
 		StateFile:     strings.TrimSpace(os.Getenv("MB_STATE_FILE")),
-		FailThreshold: envIntOr("MB_FAIL_THRESHOLD", 2),
-		ProbeInterval: time.Duration(envIntOr("MB_PROBE_INTERVAL", 120)) * time.Second,
+		FailThreshold:  envIntOr("MB_FAIL_THRESHOLD", 2),
+		ProbeInterval:  time.Duration(envIntOr("MB_PROBE_INTERVAL", 120)) * time.Second,
+		GHFallbackMode: strings.TrimSpace(os.Getenv("MB_GH_FALLBACK_MODE")),
+		GHMaxJobs:      envIntOr("MB_GH_MAX_JOBS", 2),
+		GHWindow:       time.Duration(envIntOr("MB_GH_WINDOW", 600)) * time.Second,
 	})
 	if err != nil {
 		fatal(err)

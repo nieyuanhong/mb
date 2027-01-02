@@ -197,10 +197,13 @@ func runLocalTestScriptWithGuard(ctx context.Context, cwd string, req protocol.T
 			return
 		}
 		logFile = f
-		_, _ = logFile.WriteString(formatLogStartLine(req.JobID, req.Filename, shaHex, "local", start.Unix()))
+		_, _ = logFile.WriteString(formatLogStartLineWithRoute(req.JobID, req.Filename, shaHex, "local", "local", start.Unix()))
 		updateLatestLogSymlink(logPath, req.Filename)
 	}
 	finishLog := func(resp protocol.TestRunResponse, needNewline bool) protocol.TestRunResponse {
+		if resp.Route == "" {
+			resp.Route = "local"
+		}
 		if logFile != nil {
 			if needNewline {
 				_, _ = logFile.WriteString("\n")

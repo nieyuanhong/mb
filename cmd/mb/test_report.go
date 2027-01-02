@@ -23,6 +23,7 @@ type testReportHeader struct {
 	Filename  string `json:"filename"`
 	SHA256    string `json:"sha256"`
 	Pool      string `json:"pool,omitempty"`
+	Route     string `json:"route,omitempty"`
 	StartedAt int64  `json:"started_at"`
 }
 
@@ -30,6 +31,7 @@ type testReportFooter struct {
 	OK         bool   `json:"ok"`
 	JobID      string `json:"job_id"`
 	Node       string `json:"node,omitempty"`
+	Route      string `json:"route,omitempty"`
 	Filename   string `json:"filename"`
 	SHA256     string `json:"sha256"`
 	Status     string `json:"status"`
@@ -42,11 +44,16 @@ type testReportFooter struct {
 }
 
 func formatLogStartLine(jobID, filename, sha256Hex, pool string, startedAt int64) string {
+	return formatLogStartLineWithRoute(jobID, filename, sha256Hex, pool, "", startedAt)
+}
+
+func formatLogStartLineWithRoute(jobID, filename, sha256Hex, pool, route string, startedAt int64) string {
 	hdr := testReportHeader{
 		JobID:     jobID,
 		Filename:  filename,
 		SHA256:    sha256Hex,
 		Pool:      pool,
+		Route:     route,
 		StartedAt: startedAt,
 	}
 	raw, _ := json.Marshal(hdr)
@@ -58,6 +65,7 @@ func formatLogEndLine(resp protocol.TestRunResponse) string {
 		OK:         resp.OK,
 		JobID:      resp.JobID,
 		Node:       resp.Node,
+		Route:      resp.Route,
 		Filename:   resp.Filename,
 		SHA256:     resp.SHA256,
 		Status:     resp.Status,
@@ -73,13 +81,17 @@ func formatLogEndLine(resp protocol.TestRunResponse) string {
 }
 
 func writeLogStartHeader(logPath, jobID, filename, sha256Hex, pool string, startedAt int64) error {
+	return writeLogStartHeaderWithRoute(logPath, jobID, filename, sha256Hex, pool, "", startedAt)
+}
+
+func writeLogStartHeaderWithRoute(logPath, jobID, filename, sha256Hex, pool, route string, startedAt int64) error {
 	if logPath == "" {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
 		return err
 	}
-	line := formatLogStartLine(jobID, filename, sha256Hex, pool, startedAt)
+	line := formatLogStartLineWithRoute(jobID, filename, sha256Hex, pool, route, startedAt)
 	if err := os.WriteFile(logPath, []byte(line), 0644); err != nil {
 		return err
 	}
@@ -92,7 +104,7 @@ func writeLogReportAtomic(logPath, pool string, resp protocol.TestRunResponse) e
 		return err
 	}
 	var buf bytes.Buffer
-	buf.WriteString(formatLogStartLine(resp.JobID, resp.Filename, resp.SHA256, pool, resp.StartedAt))
+	buf.WriteString(formatLogStartLineWithRoute(resp.JobID, resp.Filename, resp.SHA256, pool, resp.Route, resp.StartedAt))
 	if resp.Output != "" {
 		buf.WriteString(resp.Output)
 		if !strings.HasSuffix(resp.Output, "\n") {
@@ -179,6 +191,7 @@ func parseLogReport(raw []byte) (*protocol.TestRunResponse, bool) {
 		OK:         ftr.OK,
 		JobID:      ftr.JobID,
 		Node:       ftr.Node,
+		Route:      ftr.Route,
 		Filename:   ftr.Filename,
 		SHA256:     ftr.SHA256,
 		Status:     ftr.Status,

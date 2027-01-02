@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -558,7 +559,7 @@ func cmdTestWatch(args []string) {
 
 func makeRelayTestDispatch(sc *client.SmartClient, key []byte, pool string, timeoutSec int) testDispatchFunc {
 	return func(ctx context.Context, req protocol.TestRunRequest, logPath string) protocol.TestRunResponse {
-		_ = writeLogStartHeader(logPath, req.JobID, req.Filename, req.SHA256, pool, time.Now().Unix())
+		_ = writeLogStartHeaderWithRoute(logPath, req.JobID, req.Filename, req.SHA256, pool, sc.ActiveRouteHint(), time.Now().Unix())
 		waitDur := time.Duration(timeoutSec+25) * time.Second
 		callCtx, cancel := context.WithTimeout(ctx, waitDur+10*time.Second)
 		defer cancel()
@@ -583,11 +584,11 @@ func makeRelayTestDispatch(sc *client.SmartClient, key []byte, pool string, time
 			defer ticker.Stop()
 			for {
 				pollCtx, pollCancel := context.WithTimeout(tailCtx, 5*time.Second)
-				rep, _, pErr := sc.RoundTrip(pollCtx, key, pool, defaultSenderID(), "test_status", protocol.TestStatusRequest{
+				rep, _, pErr := sc.RoundTripWithOptions(pollCtx, key, pool, defaultSenderID(), "test_status", protocol.TestStatusRequest{
 					JobID:      req.JobID,
 					IncludeLog: true,
 					LogOffset:  offset,
-				}, 10, 4*time.Second)
+				}, 10, 4*time.Second, client.RoundTripOptions{DisableGitHub: true})
 				pollCancel()
 				if pErr == nil && rep != nil {
 					var st protocol.TestStatusResponse
@@ -615,16 +616,22 @@ func makeRelayTestDispatch(sc *client.SmartClient, key []byte, pool string, time
 			}
 		}()
 
-		reply, _, err := sc.RoundTrip(callCtx, key, pool, defaultSenderID(), "test_run", req, timeoutSec+30, waitDur)
+		reply, route, err := sc.RoundTrip(callCtx, key, pool, defaultSenderID(), "test_run", req, timeoutSec+30, waitDur)
 		tailCancel()
 		<-tailDone
 		if err != nil {
+			status := "error"
+			if errors.Is(err, client.ErrGitHubFallbackBlocked) {
+				// Non-retryable circuit-breaker rejection: persist final report immediately to alert caller.
+				status = "rejected"
+			}
 			return protocol.TestRunResponse{
 				OK:       false,
 				JobID:    req.JobID,
+				Route:    route,
 				Filename: req.Filename,
 				SHA256:   req.SHA256,
-				Status:   "error",
+				Status:   status,
 				ExitCode: 1,
 				Error:    err.Error(),
 			}
@@ -634,12 +641,19 @@ func makeRelayTestDispatch(sc *client.SmartClient, key []byte, pool string, time
 			return protocol.TestRunResponse{
 				OK:       false,
 				JobID:    req.JobID,
+				Route:    route,
 				Filename: req.Filename,
 				SHA256:   req.SHA256,
 				Status:   "error",
 				ExitCode: 1,
 				Error:    "decode test_run response: " + uErr.Error(),
 			}
+		}
+		resp.Route = route
+		if strings.HasPrefix(route, "github(") {
+			warn := fmt.Sprintf("[MB_ROUTE_WARN] job %s fell back to %s (HTTP relays unreachable; inspect Cloudflare tunnel on relay host)\n", req.JobID, route)
+			fmt.Fprint(os.Stderr, warn)
+			resp.Output = warn + resp.Output
 		}
 		return resp
 	}
