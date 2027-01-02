@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	MaxBodyBytes    = 512 * 1024 // 512 KiB
-	DefaultWaitSec  = 25
-	MaxWaitSec      = 30
+	MaxBodyBytes   = 512 * 1024 // 512 KiB
+	DefaultWaitSec = 25
+	MaxWaitSec     = 30
 )
 
 // Server exposes the blind relay over HTTP.
@@ -24,16 +24,18 @@ const (
 type Server struct {
 	Broker       *Broker
 	IngressToken string
+	Audit        *AuditLogger
 }
 
 func NewServer(broker *Broker, ingressToken string) *Server {
 	return &Server{
 		Broker:       broker,
 		IngressToken: strings.TrimSpace(ingressToken),
+		Audit:        NewAuditLogger(0),
 	}
 }
 
-func (s *Server) Handler() http.Handler {
+func (s *Server) rawHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/v1/send", s.withAuth(s.handleSend))
@@ -41,6 +43,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/poll/", s.withAuth(s.handlePollSingle))
 	mux.HandleFunc("/v1/status", s.withAuth(s.handleStatus))
 	return mux
+}
+
+func (s *Server) Handler() http.Handler {
+	return WithSecurityAudit(s.rawHandler(), s.Audit)
 }
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -172,10 +178,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":     true,
 		"queues": s.Broker.Status(),
-	})
+	}
+	if s.Audit != nil {
+		resp["audit"] = s.Audit.Stats()
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
