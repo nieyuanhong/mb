@@ -263,6 +263,29 @@ func (c *Client) PublishBeacon(ctx context.Context, slot, rawURL, relayID string
 	return nil
 }
 
+// SeedBeaconCache pre-populates persisted beacon ETag and URLs so short-lived CLI processes
+// can benefit from HTTP 304 Not Modified without consuming GitHub core rate-limit quota.
+func (c *Client) SeedBeaconCache(etag string, cached map[string]BeaconPayload) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if strings.TrimSpace(etag) != "" {
+		c.beaconETag = strings.TrimSpace(etag)
+	}
+	if len(cached) > 0 {
+		c.cachedBeacons = make(map[string]BeaconPayload, len(cached))
+		for k, v := range cached {
+			c.cachedBeacons[k] = v
+		}
+	}
+}
+
+// BeaconETag returns the latest ETag observed by ReadBeacons.
+func (c *Client) BeaconETag() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.beaconETag
+}
+
 // ReadBeacons fetches and decrypts all open encrypted endpoint beacons (using ETag 304 caching).
 func (c *Client) ReadBeacons(ctx context.Context) (map[string]BeaconPayload, error) {
 	if len(c.BeaconKey) == 0 {

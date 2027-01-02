@@ -232,6 +232,7 @@ type TestRunResponse struct {
 	OK         bool   `json:"ok"`
 	JobID      string `json:"job_id"`
 	Node       string `json:"node"`
+	Route      string `json:"route,omitempty"`
 	Filename   string `json:"filename,omitempty"`
 	SHA256     string `json:"sha256,omitempty"`
 	Status     string `json:"status"` // "ok", "failed", "rejected", "cancelled", "timeout", "busy"
